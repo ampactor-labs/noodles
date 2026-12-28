@@ -1797,6 +1797,52 @@
         color: var(--dim);
         min-height: 20px;
       }
+      /* Rendering: --job is the real fraction done, 0..1. */
+      .exp-progress {
+        height: 8px;
+        margin: 2px 0 8px;
+        border-radius: 4px;
+        background: #1b1b1d;
+        border: 1px solid #000;
+        overflow: hidden;
+      }
+      .exp-progress[hidden] {
+        display: none;
+      }
+      .exp-progress::before {
+        content: "";
+        display: block;
+        height: 100%;
+        background: #e8b84b;
+        transform: scaleX(var(--job, 0));
+        transform-origin: left;
+        transition: transform 0.12s linear;
+      }
+      #sheet.exporting [data-action^="export-"] {
+        opacity: 0.45;
+        pointer-events: none;
+      }
+      #file-btn {
+        position: relative;
+        overflow: hidden;
+      }
+      #file-btn.busy::after,
+      #file-btn.ready::after {
+        content: "";
+        position: absolute;
+        left: 0;
+        right: 0;
+        bottom: 0;
+        height: 3px;
+        background: #e8b84b;
+        transform: scaleX(var(--job, 0));
+        transform-origin: left;
+        transition: transform 0.12s linear;
+      }
+      #file-btn.ready::after {
+        background: #39a35e;
+        transform: none;
+      }
       .exp-links {
         display: flex;
         flex-direction: column;

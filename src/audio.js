@@ -88,7 +88,11 @@ if (typeof window !== "undefined") window.__noodlesTone = Tone;
 // Time("16n").toSeconds() across 40..220 BPM, and reads the ACTIVE context's
 // transport exactly as Tone.Time did, so offline renders keep their tempo.
 const midiToFreq = (m) => 1 / (1 / (440 * Math.pow(2, (m - 69) / 12)));
-const sixteenth = () => 15 / Tone.getTransport().bpm.value;
+// An export's step walk runs in slices between the live transport's own ticks,
+// with the live context ambient, so it carries its song's 16th here for the
+// length of each step: nudging the tempo mid-render can't bend the file.
+let walkSixteenth = null;
+const sixteenth = () => walkSixteenth ?? 15 / Tone.getTransport().bpm.value;
 
 export const TRACK_KEYS = ["harmony", "drums", "bass", "melody"];
 export const MELODIC_TRACKS = ["harmony", "bass", "melody"];
@@ -974,8 +978,9 @@ export function roomModule(raw) {
 // awaits its callback, so a load awaited inside that callback would leave
 // every Tone.now() the live transport asks in the meantime answered by the
 // offline clock. Here the context is created, loaded and only then made
-// current, for a build that stays synchronous. Same signature as Tone.Offline.
-export async function offlineRender(callback, duration, channels = 2, sampleRate = Tone.getContext().sampleRate) {
+// current, for a build that stays synchronous. Same signature as Tone.Offline,
+// plus onProgress(0..1).
+export async function offlineRender(callback, duration, channels = 2, sampleRate = Tone.getContext().sampleRate, onProgress = null) {
   const original = Tone.getContext();
   const context = new Tone.OfflineContext(channels, duration, sampleRate);
   await roomModule(context.rawContext);
@@ -987,7 +992,24 @@ export async function offlineRender(callback, duration, channels = 2, sampleRate
   } finally {
     Tone.setContext(original);
   }
-  return new Tone.ToneAudioBuffer(await rendering);
+  const unwatch = onProgress ? watchRender(context, duration, onProgress) : null;
+  try {
+    return new Tone.ToneAudioBuffer(await rendering);
+  } finally {
+    unwatch?.();
+  }
+}
+// How far a render has got, read off the two clocks that do the work: first
+// Tone walks the steps and schedules every note (its own clock), then the
+// browser renders the audio on its own thread (the native context's
+// currentTime, which advances as it goes). Nothing here is a guess about how
+// long a phone takes. The walk is the small part, so it gets the small share.
+const WALK_SHARE = 0.12;
+function watchRender(context, duration, onProgress) {
+  const raw = context.rawContext;
+  const done = (t) => Math.max(0, Math.min(1, (t || 0) / duration));
+  const timer = setInterval(() => onProgress(WALK_SHARE * done(context.currentTime) + (1 - WALK_SHARE) * done(raw.currentTime)), 100);
+  return () => clearInterval(timer);
 }
 if (typeof window !== "undefined") window.__noodlesOffline = offlineRender;
 
@@ -2956,10 +2978,11 @@ export function createAudio(song) {
   // the session-record mute lane, the channel gates and the export's audible()
   // all used to spell it out for themselves.
   const anySoloOn = () => TRACK_KEYS.some((track) => channelState[track].solo);
-  const trackMutedNow = (track) => {
-    const st = channelState[track];
-    return !!st && (st.mute || (anySoloOn() && !st.solo));
+  const mutedOnDesk = (desk, track) => {
+    const st = desk[track];
+    return !!st && (st.mute || (TRACK_KEYS.some((t) => desk[t].solo) && !st.solo));
   };
+  const trackMutedNow = (track) => mutedOnDesk(channelState, track);
   // A strip's level is its fader, or silence while it is muted or soloed out.
   // Mute used to be Tone.Channel's own switch: a hard step to -Infinity
   // written with `.value`, so it landed 0.25 s after the tap and could click,
@@ -3746,17 +3769,30 @@ export function createAudio(song) {
     onVisual(cb) {
       visualCb = cb;
     },
+    // Everything a render reads, copied at the tap. A render takes seconds and
+    // the app stays playable while it runs, so without this an edit, a fader or
+    // a dice roll in the middle landed in the file, and four stems could come
+    // from four different songs. Pass one copy to every pass of an export.
+    renderSource() {
+      return {
+        song: structuredClone(song),
+        patches: structuredClone(patches),
+        master: { ...masterState },
+        desk: structuredClone(channelState),
+      };
+    },
     // --- offline WAV render: the same buildGraph as live, driven linearly ---
     // Render through the real graph. Default: the whole arrangement, one pass,
     // with a tail. opts.loop = {start, len} instead renders a SEAMLESS loop of
     // the region — two cycles back to back, keeping the second, so the first
     // pass's reverb/echo/release tail bleeds into the second's downbeat and the
     // file wraps into itself with no click when a looper repeats it.
+    // opts.from is a renderSource() copy; opts.onProgress hears 0..1.
     async renderOffline(soloTrack, opts = {}) {
+      const { song, patches, master, desk } = opts.from || this.renderSource();
       const barSec = 240 / song.tempo;
       const runPass = (dur, stopStep, barOf) => {
         const patchesCopy = structuredClone(patches);
-        const masterCopy = { ...masterState };
         return offlineRender(({ transport: offTr }) => {
           offTr.bpm.value = song.tempo;
           // Which returns does this pass need? Only sends on AUDIBLE tracks
@@ -3765,7 +3801,7 @@ export function createAudio(song) {
           // Same mute rule the live gates use (trackMutedNow), plus the one
           // thing only an export has: a stems pass mutes everything but its
           // own track, whatever the desk says.
-          const stemMuted = (k) => (soloTrack ? k !== soloTrack : trackMutedNow(k));
+          const stemMuted = (k) => (soloTrack ? k !== soloTrack : mutedOnDesk(desk, k));
           const audible = (k) => !stemMuted(k);
           // A return is needed when a static send is open OR a recorded ride
           // opens one mid-song — without the scan a ride would render dry.
@@ -3777,16 +3813,16 @@ export function createAudio(song) {
           // graph, so opts.graph survives only as an ignored probe flag.
           const g = buildGraph({
             meters: false,
-            withVerb: TRACK_KEYS.some((k) => audible(k) && sendGain(channelState[k].verb) > 0) || rides("verb"),
-            withEcho: TRACK_KEYS.some((k) => audible(k) && sendGain(channelState[k].echo) > 0) || rides("echo"),
+            withVerb: TRACK_KEYS.some((k) => audible(k) && sendGain(desk[k].verb) > 0) || rides("verb"),
+            withEcho: TRACK_KEYS.some((k) => audible(k) && sendGain(desk[k].echo) > 0) || rides("echo"),
           });
           for (const t of TRACK_KEYS) applyPatchTo(g, t, patchesCopy[t]);
           // A sample-bank render leaves the synth kit out of the graph; a hit
           // that falls through to it (a missing buffer) reconnects it.
           if (patchesCopy.drums.bank === "sample" && samplesReady) setSynthKit(g, false);
-          applyMasterTo(g, masterCopy); // the export hears the same bus moves
+          applyMasterTo(g, master); // the export hears the same bus moves
           for (const k of TRACK_KEYS) {
-            const st = channelState[k];
+            const st = desk[k];
             const muted = stemMuted(k);
             g.channels[k].set({ volume: muted ? -Infinity : st.vol, pan: st.pan, mute: muted });
             g.verbSends[k].gain.value = sendGain(st.verb);
@@ -3801,17 +3837,22 @@ export function createAudio(song) {
           // Send rides restore to the mixer state this render captured; no
           // wakeSend — offline returns are built or skipped, never parked.
           const sendsCopy = Object.fromEntries(
-            TRACK_KEYS.map((k) => [k, { verb: channelState[k].verb, echo: channelState[k].echo }])
+            TRACK_KEYS.map((k) => [k, { verb: desk[k].verb, echo: desk[k].echo }])
           );
           const vstate = { prev: null, sends: (t) => sendsCopy[t] };
           let step = 0;
           new Tone.Loop((time) => {
             if (step >= stopStep) return;
-            playArrangementStepOn(g, patchesCopy, vstate, song, barOf(step), step % 16, time);
+            walkSixteenth = 15 / song.tempo;
+            try {
+              playArrangementStepOn(g, patchesCopy, vstate, song, barOf(step), step % 16, time);
+            } finally {
+              walkSixteenth = null;
+            }
             step += 1;
           }, "16n").start(0);
           offTr.start(0);
-        }, dur);
+        }, dur, 2, undefined, opts.onProgress);
       };
 
       const loop = opts.loop && opts.loop.len >= 1 ? opts.loop : null;

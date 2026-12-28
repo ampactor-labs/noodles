@@ -4759,7 +4759,12 @@ function attachArrGestures(scroll) {
 // ---------------------------------------------------------------------------
 // Project + WAV Export
 // ---------------------------------------------------------------------------
-function encodeWav(buffer) {
+const nextTask = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+// 16-bit PCM, in slices: a long song is millions of samples, and packing them
+// in one go froze the screen (and the progress bar) right at the finish line.
+// Each slice works for about a frame, then lets the page breathe.
+async function encodeWav(buffer, onProgress) {
   const numCh = buffer.numberOfChannels;
   const sr = buffer.sampleRate;
   const len = buffer.length;
@@ -4775,14 +4780,26 @@ function encodeWav(buffer) {
   view.setUint16(22, numCh, true); view.setUint32(24, sr, true);
   view.setUint32(28, sr * blockAlign, true); view.setUint16(32, blockAlign, true);
   view.setUint16(34, bitsPerSample, true); writeStr(36, "data"); view.setUint32(40, dataSize, true);
+  // WAV is little-endian and so is every machine with a browser on it, so the
+  // samples go straight into an Int16Array over the same bytes.
+  const pcm = new Int16Array(buf, 44);
   const channels = [];
   for (let c = 0; c < numCh; c++) channels.push(buffer.getChannelData(c));
-  let off = 44;
-  for (let i = 0; i < len; i++) {
+  const SLICE = 32768;
+  let due = performance.now() + 12;
+  for (let start = 0; start < len; start += SLICE) {
+    const end = Math.min(len, start + SLICE);
     for (let c = 0; c < numCh; c++) {
-      const s = Math.max(-1, Math.min(1, channels[c][i]));
-      view.setInt16(off, s < 0 ? s * 0x8000 : s * 0x7FFF, true);
-      off += 2;
+      const src = channels[c];
+      for (let i = start, o = start * numCh + c; i < end; i++, o += numCh) {
+        const v = Math.max(-1, Math.min(1, src[i]));
+        pcm[o] = v < 0 ? v * 0x8000 : v * 0x7fff;
+      }
+    }
+    if (performance.now() >= due) {
+      onProgress?.(end / len);
+      await nextTask();
+      due = performance.now() + 12;
     }
   }
   return new Blob([buf], { type: "audio/wav" });
@@ -4826,9 +4843,10 @@ function captureProject() {
   };
 }
 
-function downloadProject() {
+function downloadProject(status) {
   const json = JSON.stringify(captureProject(), null, 2);
   downloadBlob(new Blob([json], { type: "application/json" }), "noodles-project.noodles");
+  status.textContent = "Project file sent to your downloads";
 }
 
 function restoreDevices(devices = {}) {
@@ -4951,7 +4969,10 @@ function saveLocalProject(status) {
   try {
     const had = !!localStorage.getItem(LOCAL_PROJECT_KEY);
     localStorage.setItem(LOCAL_PROJECT_KEY, JSON.stringify(captureProject()));
-    status.textContent = had ? "Kept on this device (replaced the previous one)" : "Kept on this device";
+    // The clock is the receipt: this save is instant, so a second press would
+    // otherwise repeat the same words and look like it did nothing.
+    const at = new Date().toLocaleTimeString([], { hour: "numeric", minute: "2-digit", second: "2-digit" });
+    status.textContent = `Kept on this device at ${at}${had ? ", replacing the previous one" : ""}`;
   } catch (e) {
     status.textContent = "Save failed: " + e.message;
   }
@@ -4976,11 +4997,34 @@ function loadLocalProject(status) {
 // the sheet mid-render loses nothing \u2014 reopen and the finished files are there.
 let exporting = false;
 let exportOffers = []; // { url, blob, name, label }
+let exportText = ""; // the last thing the export said, for a reopened sheet
 let expStatusEl = null;
 let expLinksEl = null;
+let expBarEl = null;
 
 function setExportStatus(text) {
+  exportText = text;
   if (expStatusEl?.isConnected) expStatusEl.textContent = text;
+}
+
+// The render's progress, real work only: the engine reports how far its two
+// clocks have got (audio.renderOffline's onProgress) and the WAV packing how
+// many samples it has written. Shown in two places from one number: the bar in
+// the Export sheet, and a line along the foot of the File button, so a closed
+// sheet still says how it's going. null = nothing running.
+let exportFrac = null;
+function setExportProgress(frac) {
+  exportFrac = frac;
+  if (fileBtn) {
+    fileBtn.classList.toggle("busy", frac !== null);
+    if (frac !== null) fileBtn.classList.remove("ready");
+    fileBtn.style.setProperty("--job", frac ?? 0);
+  }
+  if (!expBarEl?.isConnected) return;
+  expBarEl.hidden = frac === null;
+  expBarEl.style.setProperty("--job", frac ?? 0);
+  expBarEl.setAttribute("aria-valuenow", String(Math.round((frac ?? 0) * 100)));
+  sheet.classList.toggle("exporting", frac !== null); // the render buttons rest
 }
 
 function clearExportOffers() {
@@ -5008,6 +5052,9 @@ function renderExportOffers() {
         if (navigator.canShare?.({ files: [file] })) {
           e.preventDefault();
           await navigator.share({ files: [file], title: o.name });
+          setExportStatus(`${o.name} shared`);
+        } else {
+          setExportStatus(`${o.name} sent to your downloads`);
         }
       } catch { /* share dismissed or unsupported \u2014 the download attribute stands in */ }
     });
@@ -5038,31 +5085,40 @@ async function doExport(mode) {
   if (exporting) return;
   exporting = true;
   clearExportOffers();
-  setExportStatus(mode === "loop" ? "Rendering loop\u2026" : mode === "master" ? "Rendering master\u2026" : "Rendering stems\u2026");
+  // Files carry their key (Eb-dorian, F#-major): the later-improvement
+  // pass in another tool starts with the one fact it always needs.
+  const keySlug = `${keyDisplayName(song.key, song.scale).replace("\u266f", "#").replace("\u266d", "b")}-${song.scale}`;
+  const bars = `${song.loop.len} ${song.loop.len === 1 ? "bar" : "bars"}`;
+  const jobs = {
+    loop: [{ what: "loop", file: "-loop", label: `Save loop \u00b7 ${bars}`, opts: { loop: { start: song.loop.start, len: song.loop.len } } }],
+    master: [{ what: "master", file: "", label: "Save master WAV" }],
+    stems: TRACKS.map((t, i) => ({ what: `${t.name} (${i + 1} of ${TRACKS.length})`, solo: t.key, file: `-${t.key}`, label: `Save ${t.name} stem` })),
+  }[mode];
+  const ready = { loop: "Seamless loop ready", master: "Master ready", stems: "Stems ready" }[mode];
   try {
-    // Files carry their key (Eb-dorian, F#-major): the later-improvement
-    // pass in another tool starts with the one fact it always needs.
-    const keySlug = `${keyDisplayName(song.key, song.scale).replace("\u266f", "#").replace("\u266d", "b")}-${song.scale}`;
-    if (mode === "loop") {
-      const buf = await audio.renderOffline(null, { loop: { start: song.loop.start, len: song.loop.len } });
-      offerSave(encodeWav(buf), `noodles-${keySlug}-loop.wav`, `Save loop \u00b7 ${song.loop.len} ${song.loop.len === 1 ? "bar" : "bars"}`);
-      setExportStatus("Seamless loop ready \u2014 tap to save:");
-    } else if (mode === "master") {
-      const buf = await audio.renderOffline(null);
-      offerSave(encodeWav(buf), `noodles-${keySlug}.wav`, "Save master WAV");
-      setExportStatus("Master ready \u2014 tap to save:");
-    } else {
-      for (const t of TRACKS) {
-        setExportStatus(`Rendering ${t.name}\u2026`);
-        const buf = await audio.renderOffline(t.key);
-        offerSave(encodeWav(buf), `noodles-${keySlug}-${t.key}.wav`, `Save ${t.name} stem`);
-      }
-      setExportStatus("Stems ready \u2014 tap to save:");
+    const from = audio.renderSource(); // the song as it was at the tap, for every file
+    for (const [i, job] of jobs.entries()) {
+      // The render is nearly all of the wait; packing the file is the last sliver.
+      const show = (f) => {
+        const frac = (i + f) / jobs.length;
+        setExportProgress(frac);
+        setExportStatus(`Rendering ${job.what}\u2026 ${Math.floor(frac * 100)}%`);
+      };
+      show(0);
+      expBarEl?.isConnected && expBarEl.scrollIntoView({ block: "nearest" });
+      const buf = await audio.renderOffline(job.solo || null, { ...job.opts, from, onProgress: (f) => show(f * 0.96) });
+      const wav = await encodeWav(buf, (f) => show(0.96 + 0.04 * f));
+      offerSave(wav, `noodles-${keySlug}${job.file}.wav`, job.label);
     }
+    setExportStatus(`${ready} \u2014 tap to save:`);
   } catch (e) {
     setExportStatus("Export failed: " + e.message);
   }
   exporting = false;
+  setExportProgress(null);
+  // Over behind a closed sheet, either way it went: the File button keeps a
+  // mark until it's opened.
+  if (!expStatusEl?.isConnected || !sheet.classList.contains("open")) fileBtn?.classList.add("ready");
 }
 
 // The round-trip principle, on paper: the same painter the harmony editor
@@ -5107,10 +5163,12 @@ function exportStaffPng() {
 
 function openExport() {
   resetSheet("#e8b84b");
-  const status = el("div", { class: "exp-status", text: exporting ? "Rendering\u2026" : "" });
+  const status = el("div", { class: "exp-status", text: exporting || exportOffers.length || fileBtn?.classList.contains("ready") ? exportText : "" });
+  const bar = el("div", { class: "exp-progress", role: "progressbar", "aria-label": "Rendering", "aria-valuemin": "0", "aria-valuemax": "100" });
   const links = el("div", { class: "exp-links" });
   expStatusEl = status;
   expLinksEl = links;
+  expBarEl = bar;
   const fileInput = el("input", { class: "project-file", type: "file", accept: ".noodles,.mid,.midi,application/json,audio/midi" });
   fileInput.addEventListener("change", () => loadProjectFile(fileInput.files?.[0], status));
 
@@ -5122,7 +5180,7 @@ function openExport() {
     el("div", { class: "propsection" }, [
       el("div", { class: "proplabel", text: "project" }),
       el("div", { class: "exp-grid" }, [
-        el("div", { class: "exp-btn", text: "Download Project", "data-action": "download-project", onclick: downloadProject }),
+        el("div", { class: "exp-btn", text: "Download Project", "data-action": "download-project", onclick: () => downloadProject(status) }),
         el("div", { class: "exp-btn", text: "Load Project", "data-action": "load-project", onclick: () => fileInput.click() }),
         el("div", { class: "exp-btn", text: "Keep on device", "data-action": "save-local-project", onclick: () => saveLocalProject(status) }),
         el("div", { class: "exp-btn", text: "Load from device", "data-action": "load-local-project", onclick: () => loadLocalProject(status) }),
@@ -5154,7 +5212,7 @@ function openExport() {
             song.dare = text.slice(0, 200);
             const json = JSON.stringify(captureProject(), null, 2);
             downloadBlob(new Blob([json], { type: "application/json" }), "noodles-dare.noodles");
-            status.textContent = "Dare saved — send it to someone.";
+            status.textContent = "Dare sent to your downloads — send it to someone.";
           },
         }),
       ]),
@@ -5177,9 +5235,12 @@ function openExport() {
     el("div", { class: "exp-btn", text: "\uD83C\uDFBC  Staff PNG", "data-action": "export-staff", onclick: exportStaffPng }),
   ]));
   body.appendChild(el("div", { class: "propsection" }, audioSection));
+  body.appendChild(bar);
   body.appendChild(status);
   body.appendChild(links);
   sheet.appendChild(body);
+  setExportProgress(exportFrac); // a render still running picks its bar back up
+  fileBtn?.classList.remove("ready");
   renderExportOffers(); // finished renders from an earlier open are still here
   openSheet();
 }
