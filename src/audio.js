@@ -855,6 +855,9 @@ class NoodlesRoom extends AudioWorkletProcessor {
     });
     this.x = new Float64Array(128);
     this.quiet = true;
+    // blocks left before the room may sleep: the first echo takes 30 ms to come
+    // out, so a very short sound is still inside while the output reads zero
+    this.hold = 0;
   }
   // Every delay here is longer than a render quantum, so nothing written in
   // this block is read in it: each stage runs as one tight loop over the
@@ -865,6 +868,7 @@ class NoodlesRoom extends AudioWorkletProcessor {
     const N = out.length;
     let live = false;
     if (inp) for (let n = 0; n < N; n++) if (inp[n] !== 0) { live = true; break; }
+    this.hold = live ? Math.ceil((0.1 * sampleRate) / 128) : Math.max(0, this.hold - 1);
     if (!live && this.quiet) {
       out.fill(0);
       return true;
@@ -934,7 +938,7 @@ class NoodlesRoom extends AudioWorkletProcessor {
       ln.i = i;
       ln.z = z;
     }
-    if (!live && peak < 1e-6) {
+    if (!this.hold && peak < 1e-6) {
       // rung out: clear the last -120 dB of state and sleep until input
       for (let k = 0; k < 4; k++) this.aps[k].buf.fill(0);
       for (let k = 0; k < 8; k++) { L[k].buf.fill(0); L[k].z = 0; }
@@ -3016,6 +3020,9 @@ export function createAudio(song) {
   liveVoice.wakeSend = wakeReturn;
   liveVoice.recordMotion = (track, scene, step) => {
     if (!motionArmed[track]) return false;
+    // The finger wins over the ride it is replacing: without this a second take
+    // on the drum pad kept playing the first take's kit while it recorded.
+    if (live.ridden) live.ridden[track] = null;
     recordMotionTick(track, scene, step);
     return true;
   };
@@ -3387,7 +3394,9 @@ export function createAudio(song) {
         // they're almost always in, so this awaits a settled promise, not a fetch.
         // The idle window has almost always built the verb by now; this is the
         // guarantee for the tap that beat it. Nothing has sounded yet either way.
-        await roomLoaded;
+        // A module load that never settles must not hold the first sound: past
+        // 1.5 s the combs build instead.
+        await Promise.race([roomLoaded, wait(1500)]);
         buildVerbNow();
         await loadSamples();
         clock.start(0);
@@ -3410,6 +3419,7 @@ export function createAudio(song) {
       const at = tapTime();
       transport.pause(at);
       playing = false;
+      live.ridden = null; // stopped taps play the pad's own point, not the last ride's
       // Immediately silence all voices so pause feels instant
       for (const t of MELODIC_TRACKS) {
         for (const layer of live.layers[t]) {
