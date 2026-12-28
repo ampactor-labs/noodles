@@ -137,13 +137,21 @@ const COMP_SPECS = {
   input: { threshold: -20, ratio: 4, attack: 0.005, release: 0.15, knee: 12, makeup: 6.41 },
   drumParallel: { threshold: -24, ratio: 4.5, attack: 0.004, release: 0.13, knee: 12, makeup: 8.55 },
 };
-// Every DynamicsCompressorNode carries a fixed lookahead delay (measured:
-// 6.02 ms, identical across all four configs — it is the node, not the
-// settings). It is inaudible on its own and ruinous in parallel: any bus that
-// skips a compressor arrives EARLY and combs against the buses that don't.
-// Every path into the master is delayed to this, and the kick duck is
-// scheduled against it, so the graph sums in phase.
-const COMP_LATENCY = 0.00602;
+// Every DynamicsCompressorNode carries a fixed lookahead delay, identical
+// across all four configs — it is the node, not the settings. It is
+// inaudible on its own and ruinous in parallel: any bus that skips a
+// compressor arrives EARLY and combs against the buses that don't. Every
+// path into the master is delayed to this, and the kick duck is scheduled
+// against it, so the graph sums in phase.
+//
+// It is a whole number of samples: the engine truncates 6 ms to frames
+// (264 at 44.1 kHz, 288 at 48 kHz; npm run audit measures it). The dry drum
+// bus used to wait a flat 6.02 ms, which is 265.5 frames at 44.1 kHz, and a
+// DelayNode reads a half-frame delay by averaging two samples: the main drum
+// sound went out through a two-tap lowpass (-2.4 dB at 10 kHz, -6 dB at 15)
+// and still landed a sample and a half behind the parallel half it sums with
+// (the audit's one failing row since the drums were aligned, D35).
+const compLatency = (sampleRate) => Math.floor(sampleRate * 0.006) / sampleRate;
 
 // --- Native voices ------------------------------------------------------------
 //
@@ -363,16 +371,21 @@ function releaseVoice(v, shape, time, level, sampleTime) {
 
 // A layer: one preset corner's oscillator and envelope, a polyphony cap, and
 // the morph weight as its output volume (the node PolySynth called volume).
+// `pre` is a stage of the corner's own that sits between the voices and the
+// weight (the bass corners' drives), so the weight scales the corner's
+// finished sound instead of changing how hard the stage is driven.
 class VoiceLayer {
-  constructor(raw, preset, cap, srcDb, dest) {
+  constructor(raw, preset, cap, srcDb, dest, name = "", pre = null) {
     this.raw = raw;
+    this.name = name;
     this.wave = preset.osc || preset.wave;
     this.shape = { a: preset.attack, d: preset.decay, s: preset.sustain, r: preset.release };
     this.cap = cap;
     this.level = Tone.dbToGain(srcDb);
     this.out = new Tone.Volume(0).connect(dest);
     this.volume = this.out.volume;
-    this.input = inputOf(this.out);
+    if (pre) pre.connect(this.out);
+    this.input = inputOf(pre || this.out);
     this.voices = [];
   }
   // Voices that can still sound at or after t. Offline renders schedule the
@@ -511,6 +524,17 @@ class MonoVoice {
 // equal-power law, cos and sin of wet * pi / 2. Each is a ToneAudioNode, so
 // connect/disconnect and the color splice treat it like any Tone effect.
 
+// A param write that answers a gesture or a transport step: a short ramp
+// from `at` (the step's time, or the immediate clock for a finger). Tone's
+// `.value =` lands at now(), which is currentTime PLUS the 0.25 s
+// lookAhead, so every knob, fader, pad and mute written that way sounded a
+// quarter second after the hand moved (D33). No `at` means construction or
+// an offline render's setup, where now() is the right time.
+function glide(param, value, at) {
+  if (at == null) param.value = value;
+  else param.rampTo(value, 0.02, at);
+}
+
 class NativeFx extends Tone.ToneAudioNode {
   constructor(name, stereo = false) {
     super();
@@ -597,16 +621,18 @@ class NativeChorus extends NativeFx {
     this._lfo.start();
     this.set({ depth, wet });
   }
-  set({ depth, wet } = {}) {
-    if (depth != null) {
+  set({ depth, wet } = {}, at) {
+    if (depth != null && depth !== this._depth) {
+      this._depth = depth;
       const dev = this._center * depth;
-      this._swingL.gain.value = dev;
-      this._swingR.gain.value = -dev;
+      glide(this._swingL.gain, dev, at);
+      glide(this._swingR.gain, -dev, at);
     }
-    if (wet != null) {
+    if (wet != null && wet !== this._wetValue) {
+      this._wetValue = wet;
       const [a, b] = crossfadeGains(wet);
-      this._dry.gain.value = a;
-      this._wet.gain.value = b;
+      glide(this._dry.gain, a, at);
+      glide(this._wet.gain, b, at);
     }
     return this;
   }
@@ -652,34 +678,34 @@ class NativePhaser extends NativeFx {
     this._lfo.start();
     this._range();
   }
-  // Setters skip unchanged values: updateColor runs on every patch write,
+  // Writes skip unchanged values: updateColor runs on every patch write,
   // and a moved range is twenty param writes.
-  _range() {
+  _range(at) {
     const min = this._base;
     const max = this._base * Math.pow(2, this._octaves);
     const center = (min + max) / 2;
     if (center === this._center) return;
     this._center = center;
     const dev = (max - min) / 2;
-    for (const f of this._filters) f.frequency.value = center;
-    this._swingL.gain.value = dev;
-    this._swingR.gain.value = -dev;
+    for (const f of this._filters) glide(f.frequency, center, at);
+    glide(this._swingL.gain, dev, at);
+    glide(this._swingR.gain, -dev, at);
   }
-  set frequency(hz) {
-    if (hz === this._hz) return;
-    this._hz = hz;
-    this._lfo.frequency.value = hz;
-  }
-  set octaves(o) {
-    this._octaves = o;
-    this._range();
-  }
-  set wet(w) {
-    if (w === this._wetValue) return;
-    this._wetValue = w;
-    const [a, b] = crossfadeGains(w);
-    this._dry.gain.value = a;
-    this._wet.gain.value = b;
+  update({ frequency, octaves, wet }, at) {
+    if (frequency != null && frequency !== this._hz) {
+      this._hz = frequency;
+      this._lfo.frequency.value = frequency;
+    }
+    if (octaves != null) {
+      this._octaves = octaves;
+      this._range(at);
+    }
+    if (wet != null && wet !== this._wetValue) {
+      this._wetValue = wet;
+      const [a, b] = crossfadeGains(wet);
+      glide(this._dry.gain, a, at);
+      glide(this._wet.gain, b, at);
+    }
   }
 }
 
@@ -704,17 +730,17 @@ class NativeTremolo extends NativeFx {
     }
     merge.connect(inputOf(this.output));
     for (const l of this._lfos) l.start();
-    this.depth = depth;
+    this.update({ depth });
   }
-  set frequency(hz) {
-    if (hz === this._hz) return;
-    this._hz = hz;
-    for (const l of this._lfos) l.frequency.value = hz;
-  }
-  set depth(d) {
-    if (d === this._depth) return;
-    this._depth = d;
-    for (const s of this._swings) s.gain.value = -0.5 * d;
+  update({ frequency, depth }, at) {
+    if (frequency != null && frequency !== this._hz) {
+      this._hz = frequency;
+      for (const l of this._lfos) l.frequency.value = frequency;
+    }
+    if (depth != null && depth !== this._depth) {
+      this._depth = depth;
+      for (const sw of this._swings) glide(sw.gain, -0.5 * depth, at);
+    }
   }
 }
 
@@ -737,66 +763,243 @@ class NativeAutoFilter extends NativeFx {
     this._octaves = octaves;
     this._range();
   }
-  _range() {
+  _range(at) {
     const min = this._base;
     const max = this._base * Math.pow(2, this._octaves);
     if (min === this._min && max === this._max) return;
     this._min = min;
     this._max = max;
-    this._filter.frequency.value = (min + max) / 2;
-    this._swing.gain.value = (max - min) / 2;
+    glide(this._filter.frequency, (min + max) / 2, at);
+    glide(this._swing.gain, (max - min) / 2, at);
   }
-  set frequency(hz) {
-    if (hz === this._hz) return;
-    this._hz = hz;
-    this._lfo.frequency.value = hz;
-  }
-  set baseFrequency(f) {
-    this._base = f;
-    this._range();
-  }
-  set octaves(o) {
-    this._octaves = o;
-    this._range();
+  update({ frequency, baseFrequency, octaves }, at) {
+    if (frequency != null && frequency !== this._hz) {
+      this._hz = frequency;
+      this._lfo.frequency.value = frequency;
+    }
+    if (baseFrequency != null) this._base = baseFrequency;
+    if (octaves != null) this._octaves = octaves;
+    this._range(at);
   }
 }
 
-// Tone.FeedbackDelay at wet 1: y = delay(x + feedback * y).
+// The echo: y = delay(x + feedback * lowpass(y)). The first repeat is the
+// note as played; every pass after it goes round through a Butterworth
+// lowpass at 3.2 kHz (Q -3.01, which is Butterworth in Web Audio's decibel
+// units, so the loop can never ring: D29), so each repeat comes back darker
+// than the one before and the throw sits behind the lead instead of
+// stacking bright copies of it on top. That is what every tape, bucket-
+// brigade and plugin delay does in its loop; Tone's FeedbackDelay, which
+// this replaced, didn't, and neither did this class until D35. The
+// return's 160 Hz highpass already keeps the lows out of the loop.
 class NativeEcho extends NativeFx {
   constructor({ delayTime, feedback }) {
     super("FeedbackDelay");
     this._delay = new Tone.Delay({ delayTime, maxDelay: 1 });
     this.delayTime = this._delay.delayTime;
+    this._damp = new Tone.BiquadFilter({ type: "lowpass", frequency: 3200, Q: -3.01 });
     this._fb = new Tone.Gain(feedback);
     this.input.connect(this._delay);
     this._delay.connect(this.output);
-    this._delay.connect(this._fb);
+    this._delay.connect(this._damp);
+    this._damp.connect(this._fb);
     this._fb.connect(this._delay);
   }
 }
 
+// --- The room (D35) -------------------------------------------------------------
+//
+// One AudioWorklet: four input diffusers into an eight-line feedback delay
+// network, mono in and mono out. D29 left the room as four bare damped combs
+// and named the fork: a Schroeder allpass taps a delay from inside its loop
+// and from outside it, the native graph does not promise those are the same
+// sample, and so diffusion had to wait for a room whose DSP is ours. Here
+// every sample is this code's arithmetic, so the room renders identically
+// every time on every browser (npm run audit renders it twice and compares).
+//
+// What the combs sounded like: four echoes per ~37 ms, circulating. That is
+// a flutter, not a room - a buzzy ring on every snare and a metallic sheen
+// on a held pad, and since D17 every roll plays through it. The diffusers
+// smear each input into a burst before it reaches the network, and a
+// Hadamard matrix feeds every line into every other on each pass, so the
+// echo density multiplies instead of repeating.
+//
+// Voiced to the room it replaces: RT60 2.0 s in the lows, shortening
+// through the mids (1.75 s at 1 kHz) and gone far sooner in the top (1 s at
+// 2.6 kHz), through a one-pole lowpass per line scaled to its length (Jot's
+// absorption), so every line decays at the same rate at every frequency.
+// The tone and return level are matched in makeReverb. A silent input with
+// the tail rung out skips the arithmetic, so a parked-but-built room costs a
+// zero check per block.
+const ROOM_WORKLET = `
+class NoodlesRoom extends AudioWorkletProcessor {
+  constructor(options) {
+    super();
+    const o = (options && options.processorOptions) || {};
+    const sr = sampleRate;
+    const rt60 = o.rt60 || 2;
+    const rt60Hi = o.rt60Hi || 0.5;
+    const c = Math.cos((2 * Math.PI * (o.dampHz || 2600)) / sr);
+    this.aps = [[0.00477, 0.75], [0.0036, 0.75], [0.01273, 0.625], [0.0093, 0.625]].map(([t, g]) => ({
+      buf: new Float64Array(Math.max(129, Math.round(t * sr))), i: 0, g,
+    }));
+    this.lines = [0.0297, 0.0331, 0.0371, 0.0411, 0.0437, 0.0473, 0.0517, 0.0561].map((t) => {
+      const n = Math.max(129, Math.round(t * sr));
+      const d = n / sr;
+      // the one-pole that takes this line to rt60Hi at dampHz: |H| = T there
+      const T = Math.pow(10, (-3 * d) * (1 / rt60Hi - 1 / rt60));
+      const A = 1 - T * T;
+      const B = 1 - T * T * c;
+      const a = A < 1e-9 ? 0 : (B - Math.sqrt(Math.max(0, B * B - A * A))) / A;
+      return { buf: new Float64Array(n), i: 0, g: Math.pow(10, (-3 * d) / rt60), a, z: 0, o: new Float64Array(128), m: new Float64Array(128) };
+    });
+    this.x = new Float64Array(128);
+    this.quiet = true;
+  }
+  // Every delay here is longer than a render quantum, so nothing written in
+  // this block is read in it: each stage runs as one tight loop over the
+  // block instead of the whole network per sample.
+  process(inputs, outputs) {
+    const inp = inputs[0] && inputs[0][0];
+    const out = outputs[0][0];
+    const N = out.length;
+    let live = false;
+    if (inp) for (let n = 0; n < N; n++) if (inp[n] !== 0) { live = true; break; }
+    if (!live && this.quiet) {
+      out.fill(0);
+      return true;
+    }
+    const x = this.x;
+    if (live) for (let n = 0; n < N; n++) x[n] = inp[n];
+    else x.fill(0);
+    for (let k = 0; k < 4; k++) {
+      const ap = this.aps[k];
+      const buf = ap.buf;
+      const len = buf.length;
+      const g = ap.g;
+      let i = ap.i;
+      for (let n = 0; n < N; n++) {
+        const d = buf[i];
+        const v = x[n] + g * d;
+        x[n] = d - g * v;
+        buf[i] = v;
+        if (++i === len) i = 0;
+      }
+      ap.i = i;
+    }
+    const L = this.lines;
+    for (let k = 0; k < 8; k++) {
+      const ln = L[k];
+      const buf = ln.buf;
+      const len = buf.length;
+      const o = ln.o;
+      let i = ln.i;
+      for (let n = 0; n < N; n++) {
+        o[n] = buf[i];
+        if (++i === len) i = 0;
+      }
+    }
+    const s8 = 0.35355339059327373;
+    const o0 = L[0].o, o1 = L[1].o, o2 = L[2].o, o3 = L[3].o, o4 = L[4].o, o5 = L[5].o, o6 = L[6].o, o7 = L[7].o;
+    const m0 = L[0].m, m1 = L[1].m, m2 = L[2].m, m3 = L[3].m, m4 = L[4].m, m5 = L[5].m, m6 = L[6].m, m7 = L[7].m;
+    let peak = 0;
+    for (let n = 0; n < N; n++) {
+      const a0 = o0[n] + o1[n], a1 = o0[n] - o1[n], a2 = o2[n] + o3[n], a3 = o2[n] - o3[n];
+      const a4 = o4[n] + o5[n], a5 = o4[n] - o5[n], a6 = o6[n] + o7[n], a7 = o6[n] - o7[n];
+      const y = (a1 + a3 + a5 + a7) * s8;
+      out[n] = y;
+      if (y > peak) peak = y;
+      else if (-y > peak) peak = -y;
+      const b0 = a0 + a2, b1 = a1 + a3, b2 = a0 - a2, b3 = a1 - a3;
+      const b4 = a4 + a6, b5 = a5 + a7, b6 = a4 - a6, b7 = a5 - a7;
+      m0[n] = (b0 + b4) * s8; m1[n] = (b1 + b5) * s8; m2[n] = (b2 + b6) * s8; m3[n] = (b3 + b7) * s8;
+      m4[n] = (b0 - b4) * s8; m5[n] = (b1 - b5) * s8; m6[n] = (b2 - b6) * s8; m7[n] = (b3 - b7) * s8;
+    }
+    for (let k = 0; k < 8; k++) {
+      const ln = L[k];
+      const buf = ln.buf;
+      const len = buf.length;
+      const m = ln.m;
+      const g = ln.g;
+      const a = ln.a;
+      const b = 1 - a;
+      const inj = k & 1 ? -s8 : s8;
+      let i = ln.i;
+      let z = ln.z;
+      for (let n = 0; n < N; n++) {
+        z = b * m[n] + a * z;
+        buf[i] = g * z + inj * x[n];
+        if (++i === len) i = 0;
+      }
+      ln.i = i;
+      ln.z = z;
+    }
+    if (!live && peak < 1e-6) {
+      // rung out: clear the last -120 dB of state and sleep until input
+      for (let k = 0; k < 4; k++) this.aps[k].buf.fill(0);
+      for (let k = 0; k < 8; k++) { L[k].buf.fill(0); L[k].z = 0; }
+      this.quiet = true;
+    } else {
+      this.quiet = false;
+    }
+    return true;
+  }
+}
+registerProcessor("noodles-room", NoodlesRoom);
+`;
+// The worklet room's return, matched by measurement to the combs' (see
+// makeReverb): pink noise into the send path, steady state, return RMS over
+// input RMS equal for both rooms.
+const ROOM_RETURN = 2.22;
+const ROOM_URL = typeof Blob !== "undefined" && typeof URL !== "undefined" && URL.createObjectURL
+  ? URL.createObjectURL(new Blob([ROOM_WORKLET], { type: "text/javascript" }))
+  : null;
+// One module load per context, remembered. Resolves false where there is no
+// AudioWorklet to load into; the room then builds its comb fallback.
+const roomModules = new WeakMap();
+export function roomModule(raw) {
+  if (!roomModules.has(raw)) {
+    const p = raw?.audioWorklet && ROOM_URL ? raw.audioWorklet.addModule(ROOM_URL).then(() => true, () => false) : Promise.resolve(false);
+    p.then((ok) => (p.ok = ok));
+    roomModules.set(raw, p);
+  }
+  return roomModules.get(raw);
+}
+// Tone.Offline with the room's module loaded into the offline context first.
+// The load is async, and Tone.Offline switches the ambient context BEFORE it
+// awaits its callback, so a load awaited inside that callback would leave
+// every Tone.now() the live transport asks in the meantime answered by the
+// offline clock. Here the context is created, loaded and only then made
+// current, for a build that stays synchronous. Same signature as Tone.Offline.
+export async function offlineRender(callback, duration, channels = 2, sampleRate = Tone.getContext().sampleRate) {
+  const original = Tone.getContext();
+  const context = new Tone.OfflineContext(channels, duration, sampleRate);
+  await roomModule(context.rawContext);
+  Tone.setContext(context);
+  let rendering;
+  try {
+    callback(context);
+    rendering = context.render();
+  } finally {
+    Tone.setContext(original);
+  }
+  return new Tone.ToneAudioBuffer(await rendering);
+}
+if (typeof window !== "undefined") window.__noodlesOffline = offlineRender;
+
 // Tone.Distortion at wet 1: Tone's curve, (3 + k) x 20deg / (pi + k|x|) with
 // k = 100 * amount and a dead zone under 0.001, on a 1024-point table. At
 // amount 0 it is a -9.5 dB linear stage (x / 3), which the bass corner trims
-// were measured through. The table is only rebuilt when the amount moves.
+// were measured through. One fixed curve per bass corner, built once.
 class NativeDrive extends NativeFx {
   constructor(amount) {
     super("Distortion");
     this._shaper = new Tone.WaveShaper();
     this.input.connect(this._shaper);
     this._shaper.connect(this.output);
-    this._amount = null;
-    this.distortion = amount;
-  }
-  set distortion(amount) {
-    if (amount === this._amount) return;
-    this._amount = amount;
     const k = amount * 100;
     const deg = Math.PI / 180;
     this._shaper.setMap((x) => (Math.abs(x) < 0.001 ? 0 : ((3 + k) * x * 20 * deg) / (Math.PI + k * Math.abs(x))));
-  }
-  get distortion() {
-    return this._amount;
   }
 }
 
@@ -868,12 +1071,12 @@ function sliceBuffer(buf, startSec, endSec) {
   return out;
 }
 
-function scheduleKickDuck(param, time) {
+function scheduleKickDuck(param, time, latency) {
   // The duck fires where the kick is HEARD, not where it was scheduled. Gain
   // automation lands in absolute context time, but the signal it acts on has
   // been through a compressor's lookahead to get here — so a duck scheduled at
   // the kick's note time ducked a pocket the kick hadn't arrived in yet.
-  const at = time + COMP_LATENCY;
+  const at = time + latency;
   // Hold whatever the gain is at the kick instant: resetting to 1 first put a
   // +12 dB step on the music bus at the head of every kick — a tick on
   // sustained pads, worst on dense patterns where the bus never fully recovers.
@@ -1292,12 +1495,33 @@ function cornerWeights(patch) {
   return [(1 - x) * (1 - y), x * (1 - y), (1 - x) * y, x * y];
 }
 
-// The voices that actually get triggered: the two heaviest corners,
-// renormalized to constant power. The ear tracks the nearest corners; the
-// other two still shape the sound through the blended filter/drive/envelope
-// params, which cost nothing. This caps the morph's voice bill at 2x a
-// single synth instead of 4x — the difference between a Dimensity 6300
-// keeping up and choking.
+// The melodic morph's mix (D33): bilinear corner weights with a floor taken
+// off and renormalized. Every layer's output gain, the voices a note
+// triggers, the blended trim and the blended tone controls all follow these
+// gains, so the whole sound is one continuous function of the point.
+//
+// It replaced "the two heaviest corners, renormalized", which was
+// discontinuous twice over. Where the second and third corners swap rank the
+// pair flipped, so the next note jumped timbre. Worse, a corner that left the
+// pair was muted at once: its layer held every voice already sounding, so
+// dragging across the pad mid-chord cut the chord out until the next attack
+// (measured: a held pad fell -29 -> -38 dB, the halo and root hint alone,
+// for the rest of the bar). With a floor, a corner's gain reaches zero
+// smoothly as its weight falls to the floor, so a sounding voice fades with
+// the drag instead of vanishing, and a new corner fades in at the next note.
+// At 0.18 the pad averages 2.05 sounding corners over its area (the pair
+// rule: 2.00); all four sound only in the central 4% of the pad.
+const MORPH_FLOOR = 0.18;
+function morphGains(patch) {
+  const e = cornerWeights(patch).map((w) => Math.max(0, w - MORPH_FLOOR));
+  const sum = e[0] + e[1] + e[2] + e[3];
+  return e.map((v) => v / sum);
+}
+
+// The drum sample bank's crossfade per hit: the two heaviest kits,
+// renormalized. One-shots sustain nothing, so a pair switching between hits
+// can't cut a sound off, and four kick recordings summed would smear the
+// transient the kits exist for.
 function activeLayerWeights(patch, top = 2) {
   const w = cornerWeights(patch);
   const kept = [0, 1, 2, 3]
@@ -1325,7 +1549,7 @@ const blendLog = (vals, w) => Math.exp(vals.reduce((acc, v, i) => acc + Math.log
 // Key-tracked velocity boosts: octave 1 loses audible energy to the 34 Hz
 // highpass and to small speakers, so quieter registers get pushed back up.
 // Factors close the measured octave-1 vs octave-2 RMS gaps (npm run
-// calibrate, bassOct table). Keyed by the patch's dominant corner.
+// calibrate, bassOct table). Keyed by the layer's own corner.
 function bassVelocityBoost(preset, midi) {
   if (midi >= 36) return 1;
   if (preset === "sub") return 2.5;
@@ -1342,10 +1566,10 @@ function bassVelocityBoost(preset, midi) {
 // full chain. Everything that carries the feel — master stack, comps, duck,
 // morphing, levels — is identical in both. ---
 // withVerb/withEcho: offline renders pass false to SKIP CONSTRUCTING a return
-// no audible track sends to — Freeverb's worklet combs burn render time from
-// the moment they exist, connected or not (measured ~21x on a minimal graph),
-// so a dry export must never build them. Live always constructs (native
-// nodes; the dry park makes them free).
+// no audible track sends to — a worklet runs from the moment it exists,
+// connected or not (Tone's Freeverb, measured ~21x on a minimal graph), so a
+// dry export never builds one. Live always constructs; the dry park and the
+// room's own silence check make an idle return nearly free.
 function buildGraph({ meters = false, withVerb = true, withEcho = true, lazyVerb = false } = {}) {
   const g = {};
   // The context this graph lives in. Per-note nodes bind here, never to the
@@ -1461,6 +1685,9 @@ function buildGraph({ meters = false, withVerb = true, withEcho = true, lazyVerb
   g.glueDrive = new Tone.Gain(Tone.dbToGain(GLUE_DRIVE_DB)).connect(glue.input);
   g.glue = glue.input;
 
+  // Not oversampled: the saturator is the stage that folds (D35). With it at
+  // 2x, oversampling this gentler tanh as well bought 1-4 dB more alias
+  // rejection for the same render cost again.
   const [clipIn, clipOut] = makeShaper((a) => Math.tanh(1.2 * a) / 1.2, 2, 2048);
   clipOut.connect(g.glueDrive);
   g.softClip = clipIn;
@@ -1529,17 +1756,26 @@ function buildGraph({ meters = false, withVerb = true, withEcho = true, lazyVerb
   // what leaves a clean, monotonic 2nd harmonic — the octave-up a phone speaker
   // can actually reproduce. 18 Hz is flat to -0.5 dB at 60 and untouched at 120.
   g.satDC = new Tone.BiquadFilter({ type: "highpass", frequency: 18, Q: 0.7 }).connect(g.satTrim);
-  g.satSum = new Tone.Gain(1).connect(g.satDC);
+  // The dry/wet blend lives INSIDE the curve (D35): (1 - SAT_WET) x plus
+  // SAT_WET times the bent tanh, one shaper, oversampled 2x. It used to be
+  // the shaper in parallel with a dry gain, un-oversampled, and a tanh driven
+  // 14-20 dB deep folds its harmonics back down as inharmonic grit: a 7 kHz
+  // tone at -14 dBFS came back with aliases 42 dB under it, where hats and
+  // the top of every saw live (npm run audit, aliasing row). Oversampling
+  // the parallel pair wasn't an option: the resampler delays the wet path
+  // and the two halves combed, taking up to 8 dB off the tone at 44.1 kHz.
+  // One series stage has no twin to comb against. A linear term is exact
+  // under the shaper's linear interpolation, and the domain (+-24) holds the
+  // loudest juice (+20 dB) over a full-scale bus, so the dry half never
+  // meets the table's end. Same sum, same level: the drive and the trim
+  // still cancel around it.
   const [satIn, satOut] = makeShaper((a) => {
     const t = Math.tanh(a);
-    return Math.tanh(a + SAT_ASYM * t * t);
-  }, 4, 4096);
-  g.satWet = new Tone.Gain(SAT_WET).connect(g.satSum);
-  satOut.connect(g.satWet);
-  g.satDry = new Tone.Gain(1 - SAT_WET).connect(g.satSum);
+    return (1 - SAT_WET) * a + SAT_WET * Math.tanh(a + SAT_ASYM * t * t);
+  }, 24, 16384, "2x");
+  satOut.connect(g.satDC);
   g.saturation = new Tone.Gain(Tone.dbToGain(SAT_DRIVE_DB));
   g.saturation.connect(satIn);
-  g.saturation.connect(g.satDry);
   g.lowShelf = new Tone.BiquadFilter({ type: "lowshelf", frequency: 100, gain: 2 }).connect(g.saturation);
   // Subsonic guard: the piano roll reaches C0 (16 Hz) and the bass lane HP at
   // 34 Hz only takes ~14 dB off it — what's left rides into the ceiling as
@@ -1564,7 +1800,8 @@ function buildGraph({ meters = false, withVerb = true, withEcho = true, lazyVerb
   // bass were 130 degrees apart at 60 Hz on the same downbeat.
   g.musicDuck = new Tone.Gain(1).connect(g.master);
   g.drumBus = new Tone.Gain(1).connect(g.master);
-  g.drumAlign = new Tone.Delay({ delayTime: COMP_LATENCY, maxDelay: 0.05 });
+  g.compLatency = compLatency(g.raw.sampleRate);
+  g.drumAlign = new Tone.Delay({ delayTime: g.compLatency, maxDelay: 0.05 });
   g.drumDry = new Tone.Gain(DRUM_DRY_GAIN).connect(g.drumAlign);
   g.drumAlign.connect(g.drumBus);
   const drumParallel = makeComp(COMP_SPECS.drumParallel);
@@ -1572,110 +1809,99 @@ function buildGraph({ meters = false, withVerb = true, withEcho = true, lazyVerb
   g.drumParallelReturn = new Tone.Gain(DRUM_PARALLEL_GAIN).connect(g.drumBus);
   drumParallel.output.connect(g.drumParallelReturn);
 
-  // Sends. Algorithmic (Freeverb) instead of convolution — far cheaper per
-  // sample on a low-end mobile CPU, and fine for a send reverb. The highpass
-  // on the reverb input keeps kicks and 808 subs out of the tail: reverberant
-  // low end reads as mud, not space. The echo carries the same highpass, a
-  // touch lower, so its repeats don't pile low-end into the feedback loop.
-  // Both returns land on the duck bus, not the master: a wet tail that skips
-  // the sidechain fills the exact pocket the kick just carved.
-  // reverbOut is whatever node feeds the duck bus — the edge the dry park
-  // cuts, in either grade.
-  // One Freeverb, both worlds (D20 repealed the lightened live grade).
-  // Its comb worklets do run whenever the context runs, but the idle park
-  // suspends the context when nothing plays, and since D17's depth floor
-  // the verb is in use whenever something does.
-  // The HPs and send taps always exist (playback code sets their gains); a
-  // skipped return just leaves them feeding a dangling — unrendered — edge.
-  // 20 ms of pre-delay before the verb: the ear locks onto the dry signal
-  // before the tail arrives, so the room reads as depth behind the mix
+  // Sends. The highpass on the reverb input keeps kicks and 808 subs out of
+  // the tail: reverberant low end reads as mud, not space. The echo carries
+  // the same highpass, a touch lower, so its repeats don't pile low-end into
+  // the feedback loop. Both returns land on the duck bus, not the master: a
+  // wet tail that skips the sidechain fills the exact pocket the kick just
+  // carved. reverbOut is whatever node feeds the duck bus — the edge the dry
+  // park cuts. The HPs and send taps always exist (playback code sets their
+  // gains); a skipped return just leaves them feeding a dangling — unrendered
+  // — edge. 20 ms of pre-delay before the verb: the ear locks onto the dry
+  // signal before the tail arrives, so the room reads as depth behind the mix
   // instead of wash on top of it — the front/back panner, not a wet knob.
   g.reverbHP = new Tone.BiquadFilter({ type: "highpass", frequency: 200, Q: 0.7 });
   g.reverbPre = new Tone.Delay({ delayTime: 0.02, maxDelay: 0.05 });
   g.reverbHP.connect(g.reverbPre);
-  // The lean room (D28). Freeverb was the most expensive resident of the
-  // render thread — a STEREO eight-comb bank whose IIRFilterNodes Blink
-  // prices at 112 ms each just to construct (869 ms for the bank, vs 0.14
-  // ms for a biquad) — and D17 keeps a room in use whenever anything
-  // plays, so the room itself is what had to get cheap. This is a mono
-  // comb bank: one explicit downmix (the return spreads center — the app is
-  // mono-forward by design) and four biquad-damped combs. Half the feedback
-  // loops of Freeverb per channel and one channel instead of two, ~zero
-  // construction tax. Damping lowpass at the old room's 2600 Hz, and fb 0.86
-  // for RT60 1.4-2.0 s across the four delays — measured, and a LONGER room
-  // than the Freeverb it replaced, whose tail fell 46 dB in half a second
-  // (RT60 ~0.64 s). "Voiced to the old room" was only ever true of level,
-  // which is measured and matched below; the decay is D28's own choice.
-  // lazyVerb stays: even cheap, there is no reason to build before paint.
-  //
-  // A damper may only damp. Web Audio prices a lowpass/highpass Q in
-  // DECIBELS of resonance rather than as a linear Q — the spec's own
-  // alpha = sin(w0)/(2 * 10^(Q/20)) — so the Q 0.5 this filter shipped with
-  // asked for half a dB of boost and got a peak of +1.59 dB at 1.9 kHz.
-  // Inside a comb at fb 0.86 that is a loop gain of 1.033: an oscillator,
-  // not a room. It climbed 6.4 dB/s from whatever was playing and the
-  // master pinned flat against the ceiling ten seconds into any dice roll —
-  // the "runaway feedback on play" an iPhone found first only because
-  // nobody here had let a jam run half a minute. -3.01 dB is Butterworth,
-  // 20*log10(1/sqrt(2)): maximally flat, |H| <= 1 at every frequency, so
-  // the loop gain is the 0.86 the RT60 arithmetic already assumed.
-  // Receipts: .tmp/verb-stability.mjs (impulse into the return, 30 s) and
-  // .tmp/room-runaway.mjs (the master, sends at D17's depth floor).
+  // The room's history, because each step is a rule the next one kept.
+  // Freeverb (stereo, eight IIRFilterNode combs, 869 ms to construct on a
+  // phone proxy) was the priciest thing on the render thread, and D17 keeps
+  // a room in use on every roll, so D28 made it a mono four-comb bank:
+  // biquad-damped, ~zero construction tax, RT60 ~2 s. D29 found that bank
+  // ran away, because Web Audio prices a lowpass Q in DECIBELS (the spec's
+  // alpha = sin(w0)/(2 * 10^(Q/20))): Q 0.5 peaked +1.59 dB at 1.9 kHz, a
+  // loop gain of 1.033 inside a comb at fb 0.86, and the master pinned
+  // against the ceiling ten seconds into any roll. -3.01 dB is Butterworth,
+  // |H| <= 1 everywhere, so a damper can only damp. D29 also removed the
+  // Schroeder allpasses, which the native graph rendered differently render
+  // to render. D35 moves the room into one worklet, where those allpasses
+  // are sample-exact and the tail is dense instead of four circulating
+  // echoes (see NoodlesRoom). The combs remain as the fallback below.
+  // lazyVerb stays: there is no reason to build before paint.
   const DAMP_Q_DB = -3.01;
+  // The room is the worklet (D35) wherever the context has its module
+  // loaded (roomModule; offlineRender loads it before an export builds).
+  // An engine without AudioWorklet gets the four damped combs D29 left:
+  // RT60 2.0 s, return 0.52, flutter and all.
   const makeReverb = () => {
     const mono = new Tone.Gain(1);
     mono.input.channelCount = 1;
     mono.input.channelCountMode = "explicit";
-    // Return level, matched to the room this one replaced: with a strip's
-    // send wide open the return reads +1.12 dB against that strip's dry
-    // output, where Freeverb read +1.08 (.tmp/room-cal.mjs, pink noise
-    // through the real send path, mono-summed because a phone speaker sums
-    // it). That is the whole meaning of the number — the send fader keeps
-    // the wet/dry ratio it had.
-    //
-    // Not measured against the program's LUFS, which is what the old 0.006
-    // claimed: the master glue and ceiling redistribute a room's energy
-    // rather than add it, so that reading is not even monotone in this gain
-    // (0.1 -> +0.04 dB, 0.36 -> -0.10 dB, 0.58 -> +0.93 dB). It also could
-    // not have been right at any value, since the bank it was fitted against
-    // never settled — "the resonant-gain arithmetic undershot twice" was an
-    // oscillator reading loud at every return level anyone tried.
-    const out = new Tone.Gain(0.52);
-    for (const t of [0.0297, 0.0371, 0.0411, 0.0437]) {
-      const dl = new Tone.Delay({ delayTime: t, maxDelay: 0.06 });
-      // Tone.Filter clamps Q to units "positive" and would throw on a
-      // Butterworth one; Tone.BiquadFilter takes it as a plain number and
-      // wraps a single native biquad, skipping Filter's Signal cascade.
-      const damp = new Tone.BiquadFilter({ type: "lowpass", frequency: 2600, Q: DAMP_Q_DB });
-      const fb = new Tone.Gain(0.86);
-      mono.connect(dl);
-      dl.connect(damp);
-      damp.connect(fb);
-      fb.connect(dl);
-      damp.connect(out);
+    let room = null;
+    if (roomModules.get(g.raw)?.ok && Tone.getContext().rawContext === g.raw) {
+      try {
+        room = Tone.getContext().createAudioWorkletNode("noodles-room", {
+          numberOfInputs: 1,
+          numberOfOutputs: 1,
+          outputChannelCount: [1],
+          channelCount: 1,
+          channelCountMode: "explicit",
+          processorOptions: { rt60: 2, rt60Hi: 1, dampHz: 2600 },
+        });
+      } catch {
+        room = null;
+      }
     }
-    // The two Schroeder allpasses that used to sit here are gone, and they
-    // had to go: a Schroeder allpass (v = x + g*v[-D]; y = v[-D] - g*v) taps
-    // one delay from INSIDE its feedback loop and from outside it, and Web
-    // Audio does not promise those two taps are the same sample. Chrome
-    // breaks a cycle by giving the loop edge its own latency, decides that
-    // per graph rather than per structure, and the result was a stage that
-    // rendered as a real allpass in some renders and as something else in
-    // others: five identical renders of this room came back -6.60, -4.58,
-    // -4.58, -4.53, -4.58 dB of impulse energy (.tmp/room-alone.mjs). An
-    // allpass preserves energy, so -6.60 — the combs' own energy, unchanged
-    // — is the only one of those that was an allpass at all. The four combs
-    // on their own render bit-identically every time.
+    // Return level, matched to the room this one replaced: with a strip's
+    // send wide open the return reads the same against that strip's dry
+    // output as the combs did (+1.12 dB, where Freeverb before them read
+    // +1.08), measured with pink noise through the real send path and
+    // mono-summed because a phone speaker sums it. That is the whole meaning
+    // of the number — the send fader keeps the wet/dry ratio it had.
     //
-    // What a browser will not promise, this file cannot claim. Tone's
-    // Freeverb ran its combs and allpasses inside AudioWorklets for exactly
-    // this reason; D28 traded the worklets away for construction cost and
-    // inherited the native graph's soft cycle semantics with them. Diffusion
-    // comes back the day the room moves into one worklet — where the DSP is
-    // ours, sample-exact, and identical on every browser. Until then the
-    // room is four damped combs: less lush, and the same on every device.
+    // Not measured against the program's LUFS: the master glue and ceiling
+    // redistribute a room's energy rather than add it, so that reading is
+    // not even monotone in this gain (0.1 -> +0.04 dB, 0.36 -> -0.10 dB,
+    // 0.58 -> +0.93 dB, on the combs).
+    const out = new Tone.Gain(room ? ROOM_RETURN : 0.52);
+    if (room) {
+      // The combs' voice: their tail left through the dampers' Butterworth
+      // lowpass at 2.6 kHz, so the room answered dark, as depth behind the
+      // mix rather than wash on top of it. The network taps its lines before
+      // any damping, and without this it answered 9 dB brighter at 5 kHz and
+      // 16 dB at 8.
+      const tone = new Tone.BiquadFilter({ type: "lowpass", frequency: 2600, Q: DAMP_Q_DB });
+      mono.connect(tone);
+      tone.connect(room);
+      room.connect(inputOf(out));
+    } else {
+      for (const t of [0.0297, 0.0371, 0.0411, 0.0437]) {
+        const dl = new Tone.Delay({ delayTime: t, maxDelay: 0.06 });
+        // Tone.Filter clamps Q to units "positive" and would throw on a
+        // Butterworth one; Tone.BiquadFilter takes it as a plain number and
+        // wraps a single native biquad, skipping Filter's Signal cascade.
+        const damp = new Tone.BiquadFilter({ type: "lowpass", frequency: 2600, Q: DAMP_Q_DB });
+        const fb = new Tone.Gain(0.86);
+        mono.connect(dl);
+        dl.connect(damp);
+        damp.connect(fb);
+        fb.connect(dl);
+        damp.connect(out);
+      }
+    }
     g.reverb = mono;
     g.reverbOut = out;
+    g.roomKind = room ? "worklet" : "combs";
     g.reverbPre.connect(mono);
     return out;
   };
@@ -1758,14 +1984,14 @@ function buildGraph({ meters = false, withVerb = true, withEcho = true, lazyVerb
 
   // Layer factory: one voice layer per preset corner, oscillator and envelope
   // FIXED to that corner. Morphing crossfades whole voices — each corner keeps
-  // its identity, the blend does the work. Layers below ~2% weight are muted
+  // its identity, the blend does the work. Layers with no morph gain are muted
   // and never triggered, so parked-at-a-corner costs what a single synth did.
   // The source level folds into each voice's envelope (the level that hits
   // the drive stage); the layer's output volume carries only the morph weight
   // (applyMorphTo). Caps are per layer: a full 13th is seven tones, and the
   // pad must hold one chord plus the tail of the last.
-  const makeLayers = (table, poly, dest, srcDb) =>
-    Object.values(table).map((p) => new VoiceLayer(g.raw, p, poly, srcDb, dest));
+  const makeLayers = (table, poly, dest, srcDb, pre = null) =>
+    Object.entries(table).map(([name, p]) => new VoiceLayer(g.raw, p, poly, srcDb, dest, name, pre?.(p)));
 
   // Harmony: morphing pad + mono shimmer an octave up + a quiet low-mid root
   // hint. Bass owns the low end, so the pad and the hint are highpassed.
@@ -1785,9 +2011,9 @@ function buildGraph({ meters = false, withVerb = true, withEcho = true, lazyVerb
   g.padSwing = new Tone.Gain(0).connect(g.padFilter.frequency);
   padLfo.connect(inputOf(g.padSwing));
   padLfo.start();
-  g.setPadSweep = (min, max) => {
-    g.padFilter.frequency.value = (min + max) / 2;
-    g.padSwing.gain.value = (max - min) / 2;
+  g.setPadSweep = (min, max, at) => {
+    glide(g.padFilter.frequency, (min + max) / 2, at);
+    glide(g.padSwing.gain, (max - min) / 2, at);
   };
   g.setPadSweep(850, 2600);
   g.padHighpass.connect(g.padUnbox);
@@ -1806,7 +2032,7 @@ function buildGraph({ meters = false, withVerb = true, withEcho = true, lazyVerb
   g.rootHintFilter = new Tone.BiquadFilter({ type: "highpass", frequency: 120, Q: 0.7 }).connect(g.colorIn.harmony);
   g.sub = new MonoVoice(g.raw, { wave: "sine", attack: 0.08, decay: 0.4, sustain: 0.85, release: 1.6 }, SOURCE_LEVEL_DB.harmonyRoot, inputOf(g.rootHintFilter));
 
-  // Bass and lead: layers feed the shared drive/filter lane. The static
+  // Bass and lead: layers feed the shared filter lane. The static
   // carve filters are the phone-speaker translation layer (a 250 Hz–4 kHz
   // driver hears midrange or nothing): the bass gets +2 dB of upper-harmonic
   // presence at 900 Hz so its NOTE survives a speaker that can't make its
@@ -1815,8 +2041,15 @@ function buildGraph({ meters = false, withVerb = true, withEcho = true, lazyVerb
   g.bassHighpass = new Tone.BiquadFilter({ type: "highpass", frequency: 34, Q: 0.7 }).connect(g.colorIn.bass);
   g.bassPresence = new Tone.BiquadFilter({ type: "peaking", frequency: 900, Q: 1, gain: 2 }).connect(g.bassHighpass);
   g.bassFilter = new Tone.BiquadFilter({ type: "lowpass", frequency: 750, Q: 0.9 }).connect(g.bassPresence);
-  g.bassDrive = new NativeDrive(0).connect(g.bassFilter);
-  g.bassLayers = makeLayers(BASS_PRESETS, 4, g.bassDrive, SOURCE_LEVEL_DB.bass);
+  // Each bass corner drives its own voices, and the morph weight comes after
+  // the drive (D33). One shared drive at the blended amount ran every point
+  // between corners through a stage no corner uses, with a gain no trim
+  // accounts for: deep's amount-0 stage is x/3 and pluck's is +15 dB of
+  // small-signal gain, so the midpoint between them drove deep's sine through
+  // +10 dB and the pad's interior came out 3.5 dB over its corners (5x5
+  // offline map). It also rebuilt the 1024-point curve on every pointermove.
+  // Four fixed curves are built once.
+  g.bassLayers = makeLayers(BASS_PRESETS, 4, g.bassFilter, SOURCE_LEVEL_DB.bass, (p) => new NativeDrive(p.drive || 0));
   g.leadHighpass = new Tone.BiquadFilter({ type: "highpass", frequency: 180, Q: 0.7 }).connect(g.colorIn.melody);
   g.leadPresence = new Tone.BiquadFilter({ type: "highshelf", frequency: 2600, gain: 1.8 }).connect(g.leadHighpass);
   g.leadFilter = new Tone.BiquadFilter({ type: "lowpass", frequency: 3200, Q: 0.6 }).connect(g.leadPresence);
@@ -1959,27 +2192,43 @@ function setTrim(g, track, db, ramp, at) {
 // equal power for the opposite reason — see hitDrumOn.
 const layerDb = (w) => 20 * Math.log10(Math.max(w, 1e-4));
 
+// The level trim between corners (D33). The trims sit after the input
+// compressor and each one answers its own corner's loudness: ambient, loud
+// and sustained, takes -6; stab, a blip that decays to nothing, takes +3.
+// Between them the mix's loudness is ambient's, so a straight average of the
+// two trims (-1.5) left the mix 2 dB over both corners. Weighting each trim
+// by the amplitude its corner brings (a trim of T answers a level of about
+// -T) hands the mix the trim of whichever layer it is actually made of.
+function blendTrim(gains, w) {
+  let num = 0;
+  let den = 0;
+  gains.forEach((t, i) => {
+    const v = w[i] * Tone.dbToGain(-t);
+    num += v * t;
+    den += v;
+  });
+  return den ? num / den : 0;
+}
+
 function applyMorphTo(g, track, patch, { ramp = false, at } = {}) {
   const table = Object.values(PRESET_TABLES[track]);
-  const w = cornerWeights(patch);
-  const active = activeLayerWeights(patch);
+  const w = morphGains(patch);
   g.layers[track].forEach((layer, i) => {
-    const entry = active.find((a) => a.i === i);
-    const db = entry ? layerDb(entry.w) : -96;
+    const db = w[i] > 0 ? layerDb(w[i]) : -96;
     if (ramp) layer.volume.rampTo(db, 0.03, at);
     else layer.volume.value = db;
   });
-  setTrim(g, track, blendLin(table.map((p) => p.gain), w), ramp, at);
+  setTrim(g, track, blendTrim(table.map((p) => p.gain), w), ramp, at);
+  const when = ramp ? at : undefined;
   if (track === "harmony") {
     const filter = blendLog(table.map((p) => p.filter), w);
-    g.setPadSweep(filter * 0.5, filter * 1.5);
-    g.chorus?.set({ wet: blendLin(table.map((p) => p.chorusWet), w), depth: blendLin(table.map((p) => p.chorusDepth), w) });
+    g.setPadSweep(filter * 0.5, filter * 1.5, when);
+    g.chorus?.set({ wet: blendLin(table.map((p) => p.chorusWet), w), depth: blendLin(table.map((p) => p.chorusDepth), w) }, when);
   } else {
     const cutoff = blendLog(table.map((p) => p.cutoff), w);
     const node = track === "bass" ? g.bassFilter : g.leadFilter;
     if (ramp) node.frequency.rampTo(cutoff, 0.05, at);
     else node.frequency.value = cutoff;
-    if (track === "bass") g.bassDrive.distortion = blendLin(table.map((p) => p.drive || 0), w);
   }
 }
 
@@ -2018,14 +2267,10 @@ const COLOR_MAKERS = {
   phase(raw, amount, motion) {
     // Ten allpass stages per channel (the full grade, D20), swept at 0.1-2 Hz.
     const phaser = new NativePhaser(raw, { frequency: 0.1 + motion * 1.9, octaves: 2 + amount * 3, baseFrequency: 300, stages: 10 });
-    phaser.wet = Math.min(1, 0.3 + amount * 0.7);
+    phaser.update({ wet: Math.min(1, 0.3 + amount * 0.7) });
     return {
       nodes: [phaser],
-      updateColor: (a, m) => {
-        phaser.frequency = 0.1 + m * 1.9;
-        phaser.octaves = 2 + a * 3;
-        phaser.wet = Math.min(1, 0.3 + a * 0.7);
-      },
+      updateColor: (a, m, at) => phaser.update({ frequency: 0.1 + m * 1.9, octaves: 2 + a * 3, wet: Math.min(1, 0.3 + a * 0.7) }, at),
     };
   },
   trem(raw, amount, motion) {
@@ -2035,10 +2280,9 @@ const COLOR_MAKERS = {
     const makeup = new Tone.Gain(Tone.dbToGain(1 + amount * 5));
     return {
       nodes: [tremolo, makeup],
-      updateColor: (a, m) => {
-        tremolo.frequency = motionHz(m);
-        tremolo.depth = 0.3 + a * 0.7;
-        makeup.gain.value = Tone.dbToGain(1 + a * 5);
+      updateColor: (a, m, at) => {
+        tremolo.update({ frequency: motionHz(m), depth: 0.3 + a * 0.7 }, at);
+        glide(makeup.gain, Tone.dbToGain(1 + a * 5), at);
       },
     };
   },
@@ -2050,11 +2294,7 @@ const COLOR_MAKERS = {
     });
     return {
       nodes: [auto],
-      updateColor: (a, m) => {
-        auto.frequency = motionHz(m);
-        auto.baseFrequency = 120 + a * 180;
-        auto.octaves = 2.5 + a * 2;
-      },
+      updateColor: (a, m, at) => auto.update({ frequency: motionHz(m), baseFrequency: 120 + a * 180, octaves: 2.5 + a * 2 }, at),
     };
   },
 };
@@ -2067,8 +2307,8 @@ const colorAmount = (track, type, amount) => (type === "crush" && track !== "dru
 
 // The one path to a live color node's knobs — both appliers and the tempo
 // re-sync go through here so the per-track crush depth can't be skipped.
-function updateColorNode(g, track, patch) {
-  g.colorNodes[track]?.updateColor(colorAmount(track, g.colorTypes[track], patch.amount), patch.motion);
+function updateColorNode(g, track, patch, at) {
+  g.colorNodes[track]?.updateColor(colorAmount(track, g.colorTypes[track], patch.amount), patch.motion, at);
 }
 
 // Swapping a color used to dispose the old chain and construct the new one.
@@ -2085,10 +2325,10 @@ function updateColorNode(g, track, patch) {
 // to instead of at its construction phase. That was never a fixed quantity — it
 // already depended on when in the bar the swap landed — and offline renders
 // build each chain exactly once, so exports are unaffected either way.
-function applyColorTo(g, track, patch) {
+function applyColorTo(g, track, patch, at) {
   const type = patch.color;
   if (g.colorTypes[track] === type) {
-    updateColorNode(g, track, patch);
+    updateColorNode(g, track, patch, at);
     return;
   }
   g.colorIn[track].disconnect();
@@ -2106,7 +2346,7 @@ function applyColorTo(g, track, patch) {
   const cached = g.colorCache[track][type];
   const made = cached || (g.colorCache[track][type] = COLOR_MAKERS[type](g.raw, amount, patch.motion));
   if (cached) {
-    made.updateColor(amount, patch.motion);
+    made.updateColor(amount, patch.motion, at);
     // A reused chain keeps its internal wiring; only the two ends were cut.
     made.nodes.at(-1).connect(g.colorDest[track]);
     g.colorIn[track].connect(made.nodes[0]);
@@ -2123,15 +2363,16 @@ function applyColorTo(g, track, patch) {
   g.colorTypes[track] = type;
 }
 
-function applyPatchTo(g, track, patch, opts) {
-  if (track === "drums") applyKitMorphTo(g, patch);
+function applyPatchTo(g, track, patch, opts = {}) {
+  if (track === "drums") applyKitMorphTo(g, patch, opts);
   else applyMorphTo(g, track, patch, opts);
-  applyColorTo(g, track, patch);
+  applyColorTo(g, track, patch, opts.ramp ? opts.at : undefined);
 }
 
 // Kit morph: every kit parameter is a scalar, so drums morph by direct
 // blending — same one kick/snare/hat/clap, zero extra nodes or voices.
-function applyKitMorphTo(g, patch) {
+function applyKitMorphTo(g, patch, { ramp = false, at } = {}) {
+  const when = ramp ? at : undefined;
   const kits = Object.values(KITS);
   const w = cornerWeights(patch);
   const lin = (get) => blendLin(kits.map(get), w);
@@ -2143,26 +2384,38 @@ function applyKitMorphTo(g, patch) {
   });
   g.snare.set({ envelope: { attack: 0.001, decay: log((k) => k.snare), sustain: 0 } });
   g.hat.set({ envelope: { attack: 0.001, decay: log((k) => k.hat.decay), sustain: 0 } });
-  g.hatFilter.frequency.value = log((k) => k.hat.resonance);
+  glide(g.hatFilter.frequency, log((k) => k.hat.resonance), when);
   g.open.set({ envelope: { attack: 0.001, decay: log((k) => k.open.decay), sustain: 0, release: 0.02 } });
-  g.openFilter.frequency.value = log((k) => k.open.resonance) - 1200;
+  glide(g.openFilter.frequency, log((k) => k.open.resonance) - 1200, when);
   g.perc.set({ envelope: { attack: 0.004, decay: log((k) => k.perc.decay), sustain: 0 } });
-  g.percFilter.frequency.value = log((k) => k.perc.center);
+  glide(g.percFilter.frequency, log((k) => k.perc.center), when);
   g.clap.set({ envelope: { attack: 0.001, decay: log((k) => k.clap), sustain: 0 } });
   const gainDb = lin((k) => k.gain);
-  g.kick.volume.value = SOURCE_LEVEL_DB.kick + gainDb;
-  g.snare.volume.value = SOURCE_LEVEL_DB.snare + gainDb;
-  g.hat.volume.value = SOURCE_LEVEL_DB.hat + gainDb;
-  g.open.volume.value = SOURCE_LEVEL_DB.open + gainDb;
-  g.perc.volume.value = SOURCE_LEVEL_DB.perc + gainDb;
-  g.clap.volume.value = SOURCE_LEVEL_DB.clap + gainDb;
+  glide(g.kick.volume, SOURCE_LEVEL_DB.kick + gainDb, when);
+  glide(g.snare.volume, SOURCE_LEVEL_DB.snare + gainDb, when);
+  glide(g.hat.volume, SOURCE_LEVEL_DB.hat + gainDb, when);
+  glide(g.open.volume, SOURCE_LEVEL_DB.open + gainDb, when);
+  glide(g.perc.volume, SOURCE_LEVEL_DB.perc + gainDb, when);
+  glide(g.clap.volume, SOURCE_LEVEL_DB.clap + gainDb, when);
 }
 
 // --- Note triggers, parameterized by graph + patch state. vstate carries the
 // voice-leading memory ({ prev }) so each render gets its own. Only layers
-// carrying weight get triggered — silent corners cost nothing.
+// carrying weight get triggered — silent corners cost nothing — except while
+// the point can move under a sounding note: the track's Sound sheet is open
+// (a finger may land on the pad) or a recorded x/y ride is playing. Then
+// every corner gets the note, so a drag toward a corner fades its voice IN
+// instead of fading the chord out: a voice exists only on the layers it was
+// struck on, and a corner nobody struck has nothing to fade up (D33). The
+// cost is that track's voices at up to 2x, only for as long as that lasts.
 function eachActiveLayer(g, track, patch, fn) {
-  for (const { i } of activeLayerWeights(patch)) fn(g.layers[track][i]);
+  const layers = g.layers[track];
+  if (g.morphLive === track || g.ridden?.[track]) {
+    for (const layer of layers) fn(layer);
+    return;
+  }
+  const w = morphGains(patch);
+  for (let i = 0; i < 4; i++) if (w[i] > 0) fn(layers[i]);
 }
 
 // oct is the clip's whole-octave shift. It lands AFTER voice leading (prev
@@ -2220,12 +2473,15 @@ function playNoteStackOn(g, patches, track, slot, time) {
     return;
   }
   const stretch = track === "bass" ? 1.1 : 1;
-  const boostPreset = track === "bass" ? dominantCorner("bass", patches.bass) : null;
   for (const n of noteSlot(slot)) {
-    let vel = n.vel ?? 0.9;
-    if (track === "bass") vel *= bassVelocityBoost(boostPreset, n.midi);
+    const vel = n.vel ?? 0.9;
     const dur = sixteenth() * (n.len || 1) * stretch;
-    eachActiveLayer(g, track, patches[track], (layer) => layer.triggerAttackRelease(midiToFreq(n.midi), dur, time, vel));
+    // Each bass corner takes its own octave-1 boost (it used to be the
+    // dominant corner's, which jumped +8 dB on those notes where the pad's
+    // diagonal crossed into sub).
+    eachActiveLayer(g, track, patches[track], (layer) =>
+      layer.triggerAttackRelease(midiToFreq(n.midi), dur, time, track === "bass" ? vel * bassVelocityBoost(layer.name, n.midi) : vel)
+    );
   }
 }
 
@@ -2286,7 +2542,7 @@ function setSynthKit(g, on) {
 }
 
 function hitDrumOn(g, patches, v, time, vel = 0.9) {
-  if (v === "kick") scheduleKickDuck(g.musicDuck.gain, time);
+  if (v === "kick") scheduleKickDuck(g.musicDuck.gain, time, g.compLatency);
   if (v === "hat") chokeOpenAt(g, time);
   else if (v === "open") wakeOpenAt(g, time);
   const patch = patches.drums;
@@ -2301,7 +2557,7 @@ function hitDrumOn(g, patches, v, time, vel = 0.9) {
       return;
     }
     let played = false;
-    for (const { i, w } of activeLayerWeights(patch)) {
+    for (const { i, w } of activeLayerWeights(g.ridden?.drums || patch)) {
       const kit = SAMPLE_KIT_NAMES[i];
       const buffer = sampleBuffers[kit]?.[v];
       if (!buffer) continue;
@@ -2360,6 +2616,7 @@ function applyMotionOn(g, patchesRef, mstate, track, scene, step, time) {
       }
       mstate.motionOn[track] = false;
     }
+    if (g.ridden) g.ridden[track] = null;
     return;
   }
   const eff = { ...patchesRef[track] };
@@ -2379,6 +2636,12 @@ function applyMotionOn(g, patchesRef, mstate, track, scene, step, time) {
   // the restore-once contract for whichever side rode.
   if (patchLane || mstate.motionOn[track]) applyPatchTo(g, track, eff, { ramp: true, at: time });
   mstate.motionOn[track] = true;
+  // The ridden point, for the note triggers: they are handed the base patch,
+  // and a ride that carried the mix to a corner the base never weighted used
+  // to strike only the base's corners - which the ride had just muted, so the
+  // track went silent for as long as the ride stayed away.
+  const rides = ["x", "y"].some((p) => Array.isArray(lanes[p]) && lanes[p].length);
+  (g.ridden ||= {})[track] = rides ? eff : null;
 }
 
 // One arrangement step — shared by the live transport and the offline render.
@@ -2590,8 +2853,8 @@ export function createAudio(song) {
   const channelState = Object.fromEntries(TRACK_KEYS.map((track) => [track, { ...MIX_DEFAULTS }]));
 
   // Dry park: with every send off — the default, and most dice rolls —
-  // Freeverb's comb bank and the feedback delay process silence full-time,
-  // the priciest always-on cost on a weak phone. A parked return is
+  // the room and the feedback delay would process silence full-time, the
+  // priciest always-on cost on a weak phone. A parked return is
   // disconnected from the duck bus, which takes its whole subtree out of
   // the rendered graph; it wakes BEFORE a send opens and parks again once
   // the tail has rung out. Sound-neutral by construction: a parked return
@@ -2629,7 +2892,7 @@ export function createAudio(song) {
     returns[kind].parked = true;
   }
 
-  // Building Freeverb "when a send opens" defers it by nothing: the cold open
+  // Building the room "when a send opens" defers it by nothing: the cold open
   // IS a dice roll, D17 gives every roll a depth floor, and so the boot's own
   // setSend runs inside the module evaluation that has to finish before the app
   // can paint. That is where the 869 ms went (measured .tmp/pa-7-when.mjs: the
@@ -2639,7 +2902,10 @@ export function createAudio(song) {
   // tap somehow beats that. Until it exists the send taps feed a dangling edge,
   // which is exactly what a parked return already was — the reverb cannot be
   // heard before init() starts the transport, and init() forces it.
+  // The room's worklet module loads from the start; the build waits for it
+  // (it resolves either way — without AudioWorklet the combs build).
   let verbPending = !!live.ensureReverb;
+  const roomLoaded = roomModule(live.raw);
   function buildVerbNow() {
     if (!verbPending) return;
     verbPending = false;
@@ -2647,8 +2913,9 @@ export function createAudio(song) {
     if (!returns.verb.parked) live.reverbOut.connect(live.musicDuck);
   }
   if (verbPending) {
-    if (typeof requestIdleCallback === "function") requestIdleCallback(buildVerbNow, { timeout: 4000 });
-    else setTimeout(buildVerbNow, 1200);
+    const build = () => roomLoaded.then(buildVerbNow);
+    if (typeof requestIdleCallback === "function") requestIdleCallback(build, { timeout: 4000 });
+    else setTimeout(build, 1200);
   }
 
   // Track park, same principle one level up: a track that hasn't been asked
@@ -2689,8 +2956,19 @@ export function createAudio(song) {
     const st = channelState[track];
     return !!st && (st.mute || (anySoloOn() && !st.solo));
   };
+  // A strip's level is its fader, or silence while it is muted or soloed out.
+  // Mute used to be Tone.Channel's own switch: a hard step to -Infinity
+  // written with `.value`, so it landed 0.25 s after the tap and could click,
+  // and a fader write on a muted strip overwrote the -Infinity and un-muted
+  // it with the button still lit. One writer now, ramped from the immediate
+  // clock, reading both the fader and the gate every time.
+  const MUTED_DB = -120;
+  const writeStripLevel = (track) => {
+    const db = trackMutedNow(track) ? MUTED_DB : channelState[track].vol;
+    live.channels[track].volume.rampTo(db, 0.012, tapTime());
+  };
   function applyTrackGates() {
-    for (const track of TRACK_KEYS) live.channels[track].mute = trackMutedNow(track);
+    for (const track of TRACK_KEYS) writeStripLevel(track);
   }
 
   // The six writes the mixer owns. Split out of the public setters so setMix()
@@ -2702,12 +2980,12 @@ export function createAudio(song) {
   const applyVol = (track, raw) => {
     const db = clampTrackDb(raw);
     channelState[track].vol = db;
-    live.channels[track].volume.value = db;
+    writeStripLevel(track);
   };
   const applyPan = (track, raw) => {
     const p = Math.max(-1, Math.min(1, Number(raw) || 0));
     channelState[track].pan = p;
-    live.channels[track].pan.value = p;
+    live.channels[track].pan.rampTo(p, 0.012, tapTime());
   };
   const applySendOf = (track, kind, raw) => {
     const db = clampSendDb(raw);
@@ -3109,8 +3387,8 @@ export function createAudio(song) {
         // they're almost always in, so this awaits a settled promise, not a fetch.
         // The idle window has almost always built the verb by now; this is the
         // guarantee for the tap that beat it. Nothing has sounded yet either way.
+        await roomLoaded;
         buildVerbNow();
-        if (live.reverb?.ready) await live.reverb.ready;
         await loadSamples();
         clock.start(0);
       } catch (err) {
@@ -3235,7 +3513,7 @@ export function createAudio(song) {
       transport.bpm.value = bpm;
       syncEcho(bpm);
       // Tempo-synced colors (trem/wob) chase the new grid.
-      for (const t of TRACK_KEYS) updateColorNode(live, t, patches[t]);
+      for (const t of TRACK_KEYS) updateColorNode(live, t, patches[t], tapTime());
     },
     setSwing() {
       // Global groove lives on song.swing and is read live per trigger.
@@ -3377,6 +3655,14 @@ export function createAudio(song) {
     disarmMotion() {
       for (const t of TRACK_KEYS) motionArmed[t] = false;
     },
+    // Which room the live graph built: "worklet" (D35), "combs" (an engine
+    // without AudioWorklet), or null before the first idle window or play.
+    roomKind: () => live.roomKind || null,
+    // The track whose Sound sheet is open (null when none): its notes strike
+    // every corner, so the pad morphs a chord that is already sounding.
+    setMorphLive(track) {
+      live.morphLive = MELODIC_TRACKS.includes(track) ? track : null;
+    },
     // --- the chop deck ---
     async loadChopSample(arrayBuffer, name, mode = "auto") {
       wakeContext();
@@ -3461,7 +3747,7 @@ export function createAudio(song) {
       const runPass = (dur, stopStep, barOf) => {
         const patchesCopy = structuredClone(patches);
         const masterCopy = { ...masterState };
-        return Tone.Offline(({ transport: offTr }) => {
+        return offlineRender(({ transport: offTr }) => {
           offTr.bpm.value = song.tempo;
           // Which returns does this pass need? Only sends on AUDIBLE tracks
           // count — a muted stem's send carries silence, and an export-grade
