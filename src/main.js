@@ -18,6 +18,7 @@ import {
   makeScene,
   cloneScene,
   arrangeLength,
+  clipBar,
   noteSlot,
   normalizeScene,
   scaleNotes,
@@ -654,7 +655,7 @@ function openAboutSheet() {
   const label = (text) => el("div", { class: "about-label", text });
   const k = (g, d) => el("div", { class: "about-k" }, [el("div", { class: "about-g", text: g }), el("div", { class: "about-d", text: d })]);
   const body = el("div", { class: "editor-scroll" }, [
-    p("This is an instrument. The song playing right now was rolled on the spot, just for you, and every bit of it is yours to change. You can't break it: everything stays in key, every roll comes out mixed, and undo sits in the top bar."),
+    p("This is an instrument. It opens on a song rolled on the spot, or on the one you left, and every bit of it is yours to change. You can't break it: everything stays in key, every roll comes out mixed, and undo sits in the top bar."),
 
     label("start here"),
     k("\u25b6", "plays. \u23f9 stops."),
@@ -708,7 +709,7 @@ function openAboutSheet() {
     k("\u25cf record", "arm it in the top bar and jam: scene changes and mute moves write into the timeline, and the hatched bars play silent everywhere, exports included."),
 
     label("keep it"),
-    p("noodles opens on the song you left. Rolling a new one replaces it, so keep a song on purpose when you want it back: File saves the project to a file or keeps it on this device, and exports a WAV (master or four stems, named for your key) through the full studio chain: the scene you're on, every scene in order, or your arrangement. What you hear live IS the export chain: same compressors, same room, same everything. Staff PNG engraves your chord line onto real staff paper, ready to send to whoever's teaching you. Samples and mouth-drums stay on this device between visits. And you can write a dare into File before saving: the words travel with the project and greet whoever loads it. Nothing checks, nothing grades; the dare is between you two."),
+    p("Rolling a new song replaces the one on the screen, so keep the ones you want back: File saves the project to a file or keeps it on this device, and exports a WAV (master or four stems, named for your key) through the full studio chain: the scene you're on, every scene in order, or your arrangement. Load Project takes MIDI files too. What you hear live IS the export chain: same compressors, same room, same everything. Staff PNG engraves your chord line onto real staff paper, ready to send to whoever's teaching you. Samples and mouth-drums stay on this device between visits. And you can write a dare into File before saving: the words travel with the project and greet whoever loads it. Nothing checks, nothing grades; the dare is between you two."),
     p("Install it and noodles leaves the browser behind: full screen, its own icon, and everything (sounds, samples, exports) works with no signal at all."),
 
     label("the theory, if you want it"),
@@ -4291,13 +4292,15 @@ let arrScroll = null;
 let arrContentEl = null;
 let arrPlayhead = null;
 
-function arrMini(scene, track) {
+function arrMini(scene, track, off = 0) {
   if (track === "harmony") {
-    return el("div", { class: "arr-harmony-mini", html: scene.harmony.map((c) => `<div>${chordMarkup(c)}</div>`).join("") });
+    return el("div", { class: "arr-harmony-mini", html: scene.harmony.map((_, i) => `<div>${chordMarkup(scene.harmony[(i + off * (scene.harmonyRate === 2 ? 2 : 1)) % scene.harmony.length])}</div>`).join("") });
   }
+  const at = (s) => (off * 16 + s) % stepsFor(scene, track); // the bar this clip opens on
   if (track === "drums") {
     const mini = el("div", { class: "cmini" });
-    for (let s = 0; s < 16; s++) {
+    for (let i = 0; i < 16; i++) {
+      const s = at(i);
       const hit = scene.drums.kick[s] || scene.drums.snare[s] || scene.drums.clap[s];
       mini.appendChild(el("i", { style: `height:${hit ? 13 : scene.drums.hat[s] ? 7 : 3}px` }));
     }
@@ -4305,7 +4308,8 @@ function arrMini(scene, track) {
   }
   const lane = scene[track];
   const mini = el("div", { class: "cmini" });
-  for (let s = 0; s < 16; s++) {
+  for (let i = 0; i < 16; i++) {
+    const s = at(i);
     const notes = noteSlot(lane[s]);
     const height = notes.length ? Math.round(3 + slotPeakVel(lane[s]) * 7 + Math.min(4, notes.length - 1) * 2) : 3;
     mini.appendChild(el("i", { style: `height:${height}px` }));
@@ -4341,7 +4345,7 @@ function buildArrClip(track, idx, clip, color) {
     style: `left:${clip.start * ppb}px; width:${clip.len * ppb - 2}px; --tc:${color}`,
   });
   cl.appendChild(el("div", { class: "cnm", text: scene.tag }));
-  const mini = arrMini(scene, track);
+  const mini = arrMini(scene, track, clip.off || 0);
   if (mini) cl.appendChild(mini);
   const rz = el("div", { class: "rz" });
   cl.appendChild(rz);
@@ -4458,7 +4462,7 @@ function makeAutoPan(getClientX, onFrame) {
 // clips.
 function arrRulerTap(clientX) {
   arrPlayBar = barFromX(clientX);
-  if (audioReady) audio.setArrangePos(arrPlayBar);
+  audio.setArrangePos(arrPlayBar);
   if (arrPlayhead) arrPlayhead.style.transform = `translateX(${arrPlayBar * ppb}px)`;
   selClip = null;
   updateArrToolbar();
@@ -4525,10 +4529,13 @@ function onClipDown(e, track, idx, cl, rz) {
     pan.stop();
     cl.removeEventListener("pointermove", move);
     cl.removeEventListener("pointerup", up);
-    if (!resize && targetTrack !== track) {
+    if (changed) {
+      // The clip you just handled goes on top: last in the list is drawn last
+      // and is the one that sounds where clips overlap.
       const moved = song.arrangement[track].splice(idx, 1)[0];
-      song.arrangement[targetTrack].push(moved);
-      selClip = { track: targetTrack, idx: song.arrangement[targetTrack].length - 1 };
+      const home = resize ? track : targetTrack;
+      song.arrangement[home].push(moved);
+      selClip = { track: home, idx: song.arrangement[home].length - 1 };
     }
     if (changed) commitUndo(pre);
     renderArrangement();
@@ -4644,7 +4651,7 @@ function updateArrToolbar() {
         const c = song.arrangement[selClip.track][selClip.idx];
         if (arrPlayBar > c.start && arrPlayBar < c.start + c.len) {
           pushUndo();
-          song.arrangement[selClip.track].push({ scene: c.scene, start: arrPlayBar, len: c.start + c.len - arrPlayBar });
+          song.arrangement[selClip.track].push({ scene: c.scene, start: arrPlayBar, len: c.start + c.len - arrPlayBar, off: clipBar(c, arrPlayBar) });
           c.len = arrPlayBar - c.start;
           renderArrangement();
         }
@@ -4656,7 +4663,7 @@ function updateArrToolbar() {
         e.stopPropagation();
         pushUndo();
         const c = song.arrangement[selClip.track][selClip.idx];
-        song.arrangement[selClip.track].push({ scene: c.scene, start: c.start + c.len, len: c.len });
+        song.arrangement[selClip.track].push({ ...c, start: c.start + c.len });
         selClip = { track: selClip.track, idx: song.arrangement[selClip.track].length - 1 };
         renderArrangement();
       },
@@ -5539,6 +5546,7 @@ audio.onVisual((e) => {
           if (arrPlayBar >= c.start && arrPlayBar < c.start + c.len) {
             if (arrPlayBar === c.start) {
               c.start += 1;
+              c.off = (c.off || 0) + 1; // the rest of the clip stays where it was in its scene
               c.len -= 1;
               if (c.len <= 0) trackArr.splice(i, 1);
             } else {

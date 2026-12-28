@@ -2106,8 +2106,12 @@ export function normalizeSong(raw) {
     ARRANGE_TRACKS.map((t) => [
       t,
       (Array.isArray(arrangement[t]) ? arrangement[t] : [])
-        .filter((c) => s.scenes[c?.scene] && Number.isInteger(c.scene) && num(c.start, -1, -1, 1e9) >= 0 && c.start < MAX_ARRANGE_BARS && num(c.len, 0, 0, 1e9) >= 1)
-        .map((c) => ({ ...c, start: Math.round(c.start), len: Math.min(MAX_ARRANGE_BARS - Math.round(c.start), Math.round(c.len)) })),
+        .filter((c) => s.scenes[c?.scene] && Number.isInteger(c.scene) && num(c.start, -1, -1, 1e9) >= 0 && Math.round(c.start) < MAX_ARRANGE_BARS && num(c.len, 0, 0, 1e9) >= 1)
+        .map((c) => {
+          const start = Math.round(c.start);
+          const off = int(c.off, 0, 0, MAX_ARRANGE_BARS);
+          return { scene: c.scene, start, len: Math.min(MAX_ARRANGE_BARS - start, Math.round(c.len)), ...(off ? { off } : {}) };
+        }),
     ])
   );
   const loop = obj(s.loop);
@@ -2151,7 +2155,12 @@ export function gridArrangement(song, rows, times = 1) {
   return { arrangement, bars: Math.max(1, at) };
 }
 
+// The clip sounding at a bar. Where clips overlap, the later one in the list
+// wins, because that's the one drawn on top: what you see is what you hear.
 export function clipAt(song, track, bar) {
-  for (const c of song.arrangement[track]) if (bar >= c.start && bar < c.start + c.len) return c;
-  return null;
+  return song.arrangement[track].findLast((c) => bar >= c.start && bar < c.start + c.len) || null;
 }
+// How far into its scene a placed clip is at this bar. `off` is where the clip
+// starts reading, in bars: a split's right half carries on where the left half
+// stopped. Absent on older songs and on clips that start from the top.
+export const clipBar = (clip, bar) => bar - clip.start + (clip.off || 0);
