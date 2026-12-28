@@ -1102,3 +1102,20 @@ of scene one.
   the file and songs at bar 512; the ledger says what was dropped.
 - **Loading says how it went.** The message used to be written into a sheet
   that had just closed. The File sheet comes back open with it.
+
+### D39 — In the arrangement, the clip on top is the clip you hear
+
+From the December audit's smaller list.
+
+- **Where clips overlap, the later one in the list sounds**, because that's
+  the one drawn on top. It used to be the other way round: the clip you could
+  see was silent. A clip you move or resize goes to the top. An old song with
+  overlapping clips will now play the other one of the two in the overlap.
+- **A clip can start partway into its scene** (`off`, in bars). Split's right
+  half carries on where the left half stopped instead of starting the scene
+  over, and so does what's left of a clip after ● record writes over its
+  start. Songs without the field play from the top, as they did.
+- **The iPhone's audio session is play-and-record while the mic is open**,
+  then playback again. Playback is what gets the app past the silent switch
+  (see `createAudio`), and by the W3C draft it also ends a mic track.
+  Not tried on a device.

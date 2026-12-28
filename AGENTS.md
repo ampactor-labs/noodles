@@ -113,7 +113,9 @@ Scene = {
   melody:  [ [{midi,len,vel}...] | null × 16 ],  // scale-snapped note stacks
   bass:    [ [{midi,len,vel}...] | null × 16 ],
 }
-Clip = { scene: sceneIndex, start: bar, len: bars }   // references a scene's clip for that track
+Clip = { scene: sceneIndex, start: bar, len: bars, off?: bars }   // references a scene's clip for
+                                            //   that track; `off` = where in the scene it starts
+                                            //   reading. Overlaps: the later one in the list sounds
 ```
 
 Scale-awareness lives here: `CHORDS` is an exported **live binding** (a `let`, not a `const`)
@@ -132,7 +134,7 @@ mixolydian (all 7-note, so 7 chords each). Also here: `voiceLead` and `chordVoic
 pad's heard voicing — triad voice-led, seventh and one color tone placed rub-free; playback,
 the staff painter and `npm run probe:music` all call it, D32), `sharedTones`, `euclid`,
 the drum-voice metadata, the per-mode progression decks the dice deals from, and `makeSong` /
-`makeScene` / `cloneScene` / `arrangeLength` / `clipAt`.
+`makeScene` / `cloneScene` / `arrangeLength` / `clipAt` / `clipBar`.
 
 **`src/audio.js`** — `createAudio(song)` builds the Tone.js graph and returns the transport
 API. The one rule that matters: **`buildGraph()` is the only place the signal chain exists.**
@@ -315,11 +317,13 @@ inversion chips; send rides (verb/echo knobs on the Sound sheet, captured by
 ● ride into motion lanes, mixer state as the restore base — D16); the export
 sheet's Staff PNG (the same painter, engraved to a shareable plate);
 one-tap Transforms;
-undo/redo; groove/swing; WAV export (master + four stems, plus a seamless loop render when
-the arrangement loop is set) through the same full chain live playback runs (D20: one
+undo/redo, with the editor open or closed; groove/swing; WAV export (master + four stems, of the
+scene you're on, every scene in order or the arrangement, plus a seamless loop render when
+the arrangement loop is set) with a real progress bar, through the same full chain live playback runs (D20: one
 grade, no split) — handed back as
 tap-to-save buttons because a long render outlives a phone tap's transient activation;
-project save/load to file and localStorage; GitHub Pages deploy on push.
+autosave, and the next visit opens on the last song (D36); project save/load to file and
+localStorage; a screen wake lock while playing or rendering; GitHub Pages deploy on push.
 
 ## What's next (priority order — from `ROADMAP.md`)
 

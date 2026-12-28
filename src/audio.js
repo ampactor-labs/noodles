@@ -23,7 +23,7 @@
 // point a finger or a dice can reach is already mixed.
 
 import * as Tone from "tone";
-import { CHORDS, DRUM_VOICES, chordVoicing, harmonyChord, harmonyIndexAt, clipAt, arrangeLength, clipLaunch, clipLengthBars, noteSlot, stepsFor, compHitAt, arpNoteAt, sceneAfter, queueAfter } from "./model.js";
+import { CHORDS, DRUM_VOICES, chordVoicing, harmonyChord, harmonyIndexAt, clipAt, clipBar, arrangeLength, clipLaunch, clipLengthBars, noteSlot, stepsFor, compHitAt, arpNoteAt, sceneAfter, queueAfter } from "./model.js";
 import { store } from "./store.js";
 
 // Per-track swing: offbeat lane steps get delayed by up to a third of a 16th
@@ -2684,7 +2684,7 @@ function playArrangementStepOn(g, patches, vstate, song, bar, stepInBar, time) {
     const c = clipAt(song, trk, bar);
     if (!c) continue;
     const sc = song.scenes[c.scene];
-    const absStep = (bar - c.start) * 16 + stepInBar;
+    const absStep = clipBar(c, bar) * 16 + stepInBar;
     // A live recorder (armed track) wins over lane playback; offline renders
     // have no recorder and always play the lanes.
     if (vstate.recordMotion?.(trk, sc, absStep)) continue;
@@ -2701,10 +2701,10 @@ function playArrangementStepOn(g, patches, vstate, song, bar, stepInBar, time) {
         // Rate-aware: at 2 chords per bar the entry can change at step 8, and
         // that change is a real attack (new voicing, halo, sub). A repeated
         // entry across the halves is one chord held — no retrigger.
-        const idx = harmonyIndexAt(sc, bar - h.start, stepInBar);
+        const idx = harmonyIndexAt(sc, clipBar(h, bar), stepInBar);
         const entry = sc.harmony[idx];
         const half = sc.harmonyRate === 2;
-        const attack = stepInBar === 0 || (half && stepInBar === 8 && idx !== harmonyIndexAt(sc, bar - h.start, 0));
+        const attack = stepInBar === 0 || (half && stepInBar === 8 && idx !== harmonyIndexAt(sc, clipBar(h, bar), 0));
         if (playCompStepOn(g, patches, vstate, song, entry, stepInBar, time, sc.harmonyOct || 0, attack, half)) vstate.wake?.("harmony");
         if (stepInBar === 0) chord = entry;
       }
@@ -2713,7 +2713,7 @@ function playArrangementStepOn(g, patches, vstate, song, bar, stepInBar, time) {
   const d = gated("drums") ? null : clipAt(song, "drums", bar);
   if (d) {
     const sc = song.scenes[d.scene];
-    const idx = ((bar - d.start) * 16 + stepInBar) % stepsFor(sc, "drums");
+    const idx = (clipBar(d, bar) * 16 + stepInBar) % stepsFor(sc, "drums");
     const at = Math.max(0, time + swingOffsetFor(song, "drums", idx));
     for (const v of DRUM_VOICES) {
       if (sc.drums[v][idx] > 0) {
@@ -2729,7 +2729,7 @@ function playArrangementStepOn(g, patches, vstate, song, bar, stepInBar, time) {
     const c = clipAt(song, trk, bar);
     if (!c) continue;
     const sc = song.scenes[c.scene];
-    const idx = ((bar - c.start) * 16 + stepInBar) % stepsFor(sc, trk);
+    const idx = (clipBar(c, bar) * 16 + stepInBar) % stepsFor(sc, trk);
     const slot = sc[trk][idx];
     if (noteSlot(slot).length) {
       vstate.wake?.(trk);
@@ -3750,9 +3750,24 @@ export function createAudio(song) {
     // constraints — AGC and noise suppression would eat the transient that
     // IS the drum. Returns { done, stop() }; both resolve the sample name.
     async beginMicCapture(voice, { maxMs = 2500 } = {}) {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
-      });
+      // The playback session that lets the app sound past the iPhone's silent
+      // switch also refuses it a microphone, so ask for both while recording
+      // and hand it back after.
+      const session = (type) => {
+        try {
+          if (navigator.audioSession) navigator.audioSession.type = type;
+        } catch {}
+      };
+      session("play-and-record");
+      let stream;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
+        });
+      } catch (err) {
+        session("playback");
+        throw err;
+      }
       const rec = new MediaRecorder(stream);
       const chunks = [];
       rec.ondataavailable = (e) => chunks.push(e.data);
@@ -3761,6 +3776,7 @@ export function createAudio(song) {
         rec.onstop = async () => {
           try {
             stream.getTracks().forEach((t) => t.stop());
+            session("playback");
             const raw = await new Blob(chunks).arrayBuffer();
             const audioBuf = await Tone.getContext().rawContext.decodeAudioData(raw);
             const name = `mic ${voice}`;
