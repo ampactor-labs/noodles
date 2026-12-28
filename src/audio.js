@@ -23,7 +23,8 @@
 // point a finger or a dice can reach is already mixed.
 
 import * as Tone from "tone";
-import { CHORDS, DRUM_VOICES, chordVoicing, harmonyChord, harmonyIndexAt, clipAt, arrangeLength, clipLaunch, clipLengthBars, noteSlot, stepsFor, compHitAt, arpNoteAt } from "./model.js";
+import { CHORDS, DRUM_VOICES, chordVoicing, harmonyChord, harmonyIndexAt, clipAt, arrangeLength, clipLaunch, clipLengthBars, noteSlot, stepsFor, compHitAt, arpNoteAt, sceneAfter, queueAfter } from "./model.js";
+import { store } from "./store.js";
 
 // Per-track swing: offbeat lane steps get delayed by up to a third of a 16th
 // (1.0 = full triplet feel). Each track reads its own amount, falling back to
@@ -2767,7 +2768,7 @@ export function createAudio(song) {
   // low-latency path and can halve the press-to-ear time where the device
   // delivers it. The transport's 0.25 s lookAhead is scheduler headroom
   // either way; it never adds to a tap (tapTime bypasses it).
-  const tapFeel = typeof localStorage !== "undefined" && localStorage.getItem("noodles:tap-feel") === "tight" ? "interactive" : "playback";
+  const tapFeel = store.get("noodles:tap-feel") === "tight" ? "interactive" : "playback";
   // iPhone: Safari routes Web Audio through the RINGER channel, so the side
   // switch on silent mutes the app while the transport runs fine — "playing,
   // no sound". Declaring the session as media playback (Audio Session API,
@@ -2869,9 +2870,12 @@ export function createAudio(song) {
   setTimeout(restoreSavedSamples, 900);
   const patches = Object.fromEntries(TRACK_KEYS.map((t) => [t, defaultPatch(t)]));
   for (const t of TRACK_KEYS) applyPatchTo(live, t, patches[t]);
-  // The master bus's own patch. Defaults equal the compiled chain, so a graph
-  // built fresh and a graph with defaults applied are the same chain.
+  // The master bus's own patch, applied from the first note. The compiled chain
+  // is not these defaults (level -6 into full juice, weight and glue), so a
+  // graph left as built played up to 0.9 dB under its own export until
+  // something first touched the master.
   let masterState = normalizeMaster();
+  applyMasterTo(live, masterState);
 
   // The mixer's one copy. The UI reads it back through `mix(track)` the way it
   // already reads devices back through `patch(track)`; it does not keep a
@@ -3122,6 +3126,7 @@ export function createAudio(song) {
   // the epoch they land after it and flicker the fresh state back off.
   let queueEpoch = 0;
   let visualCb = () => {};
+  let playingCb = () => {}; // hears play and stop, whoever asked for them
 
   transport.bpm.value = song.tempo;
   // Swing is applied per trigger (swingOffsetFor), never on the transport —
@@ -3434,6 +3439,7 @@ export function createAudio(song) {
       wakeContext();
       transport.start(PLAY_START_LEAD_TIME);
       playing = true;
+      playingCb(true);
     },
     stop() {
       // Pause and release at the immediate clock: transport.pause() and
@@ -3442,6 +3448,7 @@ export function createAudio(song) {
       const at = tapTime();
       transport.pause(at);
       playing = false;
+      playingCb(false);
       live.ridden = null; // stopped taps play the pad's own point, not the last ride's
       // Immediately silence all voices so pause feels instant
       for (const t of MELODIC_TRACKS) {
@@ -3514,6 +3521,28 @@ export function createAudio(song) {
       } else {
         queuedTracks[track] = index;
         queueEpoch += 1;
+        scheduleVisual(() => visualCb({ type: "queue", activeScenes: activeScenes(), queuedTracks: getQueuedTracks(), queueEpoch }));
+      }
+    },
+    // The song's scenes changed under the transport: a scene moved, was deleted
+    // or undone (`to`: old index -> new, -1 for gone), or a whole new song took
+    // over (`restart`: its first scene, from bar one). Every track ends up on a
+    // scene that exists, so the clock never runs over nothing.
+    scenesChanged({ to = (i) => i, restart = false } = {}) {
+      for (const track of TRACK_KEYS) {
+        if (restart) {
+          resetTrack(track, 0);
+          queuedTracks[track] = -1;
+          continue;
+        }
+        trackState[track].scene = sceneAfter(song, trackState[track].scene, to);
+        queuedTracks[track] = queueAfter(song, queuedTracks[track], to);
+      }
+      curScene = restart ? 0 : sceneAfter(song, curScene, to);
+      focusIndex = curScene;
+      if (restart) arrStep = 0;
+      queueEpoch += 1;
+      if (playing && mode === "scene") {
         scheduleVisual(() => visualCb({ type: "queue", activeScenes: activeScenes(), queuedTracks: getQueuedTracks(), queueEpoch }));
       }
     },
@@ -3768,6 +3797,9 @@ export function createAudio(song) {
     },
     onVisual(cb) {
       visualCb = cb;
+    },
+    onPlaying(cb) {
+      playingCb = cb;
     },
     // Everything a render reads, copied at the tap. A render takes seconds and
     // the app stays playable while it runs, so without this an edit, a fader or

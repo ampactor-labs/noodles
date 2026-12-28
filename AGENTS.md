@@ -90,9 +90,10 @@ logic by reading state, and lean on the builder for on-device audio/feel checks.
 
 ## Architecture
 
-Five files under `src/` + `index.html`. Keep the boundaries: model is pure data + theory, audio is the
+Six files under `src/` + `index.html`. Keep the boundaries: model is pure data + theory, audio is the
 Tone.js graph, main is all UI/interaction, circle is the one carved-out view (a canvas
-projection of the model, wired by main), index.html is the shell + CSS.
+projection of the model, wired by main), store is localStorage that never throws (use it, never the
+bare global: a browser that blocks storage used to get a blank page), index.html is the shell + CSS.
 
 **`src/model.js`** — pure data and music theory, no DOM, no Tone. The `song`:
 
@@ -253,7 +254,11 @@ per-track sound dice and the one-shot pins push one each. `restoreSnap` diffs th
 trees and only re-pushes a track that actually moved, so undoing a note costs what it always
 did, and `commitUndo` — not `pushUndo` — is what marks the session touched, so a
 gesture-only session is never mistaken for an untouched one. `refreshAll()` re-renders everything after
-a key/scale change or an undo (and re-applies `setScaleContext`).
+a key/scale change or an undo (and re-applies `setScaleContext`). Anything that adds, moves or
+removes scenes ends in `followScenes(to)`, and anything that swaps the whole song in
+`startFromTheTop()`: the engine keeps its own scene index per track, and one pointing at a scene
+that's gone plays silence. The song **autosaves** (`noodles:autosave`) once touched and reopens on
+the next visit; clear that key to get a cold open while testing (D36).
 
 **`index.html`** — the dark Ableton-style CSS and the shell: `#transport`, `#session`,
 `#arrangement`, `#scrim`, `#sheet`. Colors are per-track. `vite.config.js` targets `esnext`.
