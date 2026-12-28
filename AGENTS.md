@@ -323,7 +323,8 @@ the arrangement loop is set) with a real progress bar, through the same full cha
 grade, no split) — handed back as
 tap-to-save buttons because a long render outlives a phone tap's transient activation;
 autosave, and the next visit opens on the last song (D36); project save/load to file and
-localStorage; a screen wake lock while playing or rendering; GitHub Pages deploy on push.
+localStorage; a screen wake lock while playing or rendering; a clean stop when the app is left
+(`audio.leave`, D40); GitHub Pages deploy on push.
 
 ## What's next (priority order — from `ROADMAP.md`)
 

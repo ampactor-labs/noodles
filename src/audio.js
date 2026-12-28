@@ -458,6 +458,12 @@ class VoiceLayer {
       else if (v.end > time && v.tr > time) releaseVoice(v, this.shape, time, this.level, st);
     }
   }
+  // Every voice ends at `time`, mid-tail or not yet struck. The envelopes stay
+  // where they are, so this clicks: it belongs under a shut door (leave).
+  cut(time) {
+    for (const v of this._live(time)) stopVoice(v, Math.max(v.t0, time));
+    this.voices = [];
+  }
 }
 
 // A monophonic voice (the pad's halo and root hint): Tone's Monophonic. A
@@ -505,6 +511,11 @@ class MonoVoice {
     if (!v || v.end <= time) return;
     if (v.t0 > time) stopVoice(v, v.t0);
     else if (v.tr > time) releaseVoice(v, this.shape, time, this.level, 1 / this.raw.sampleRate);
+  }
+  cut(time) {
+    const v = this.cur;
+    if (v && v.end > time) stopVoice(v, Math.max(v.t0, time));
+    this.cur = null;
   }
 }
 
@@ -797,6 +808,18 @@ class NativeAutoFilter extends NativeFx {
 // brigade and plugin delay does in its loop; Tone's FeedbackDelay, which
 // this replaced, didn't, and neither did this class until D35. The
 // return's 160 Hz highpass already keeps the lows out of the loop.
+//
+// Drop what a delay loop is still holding: from t its output and its feedback
+// stay shut for one trip round the line. What went in before t comes out into
+// nothing, and the first thing put in after t comes out as the gates open.
+function emptyLoop(gates, trip, t) {
+  for (const [param, open] of gates) {
+    param.cancelScheduledValues(t);
+    param.setValueAtTime(0, t);
+    param.setValueAtTime(open, t + trip);
+  }
+}
+
 class NativeEcho extends NativeFx {
   constructor({ delayTime, feedback }) {
     super("FeedbackDelay");
@@ -809,6 +832,10 @@ class NativeEcho extends NativeFx {
     this._delay.connect(this._damp);
     this._damp.connect(this._fb);
     this._fb.connect(this._delay);
+    this._feedback = feedback;
+  }
+  empty(t) {
+    emptyLoop([[this.output.gain, 1], [this._fb.gain, this._feedback]], this.delayTime.value, t);
   }
 }
 
@@ -863,6 +890,15 @@ class NoodlesRoom extends AudioWorkletProcessor {
     // blocks left before the room may sleep: the first echo takes 30 ms to come
     // out, so a very short sound is still inside while the output reads zero
     this.hold = 0;
+    // The time to drop the tail at, when the app is left mid-song (leave).
+    this.emptyAt = null;
+    this.port.onmessage = (e) => (this.emptyAt = e.data.emptyAt);
+  }
+  empty() {
+    for (const ap of this.aps) ap.buf.fill(0);
+    for (const ln of this.lines) { ln.buf.fill(0); ln.z = 0; }
+    this.quiet = true;
+    this.hold = 0;
   }
   // Every delay here is longer than a render quantum, so nothing written in
   // this block is read in it: each stage runs as one tight loop over the
@@ -871,6 +907,10 @@ class NoodlesRoom extends AudioWorkletProcessor {
     const inp = inputs[0] && inputs[0][0];
     const out = outputs[0][0];
     const N = out.length;
+    if (this.emptyAt !== null && currentTime >= this.emptyAt) {
+      this.emptyAt = null;
+      this.empty();
+    }
     let live = false;
     if (inp) for (let n = 0; n < N; n++) if (inp[n] !== 0) { live = true; break; }
     this.hold = live ? Math.ceil((0.1 * sampleRate) / 128) : Math.max(0, this.hold - 1);
@@ -945,9 +985,7 @@ class NoodlesRoom extends AudioWorkletProcessor {
     }
     if (!this.hold && peak < 1e-6) {
       // rung out: clear the last -120 dB of state and sleep until input
-      for (let k = 0; k < 4; k++) this.aps[k].buf.fill(0);
-      for (let k = 0; k < 8; k++) { L[k].buf.fill(0); L[k].z = 0; }
-      this.quiet = true;
+      this.empty();
     } else {
       this.quiet = false;
     }
@@ -1911,7 +1949,10 @@ function buildGraph({ meters = false, withVerb = true, withEcho = true, lazyVerb
       mono.connect(tone);
       tone.connect(room);
       room.connect(inputOf(out));
+      g.emptyRoom = (t) => room.port.postMessage({ emptyAt: t });
     } else {
+      const gates = [[out.gain, 0.52]];
+      g.emptyRoom = (t) => emptyLoop(gates, 0.0437, t);
       for (const t of [0.0297, 0.0371, 0.0411, 0.0437]) {
         const dl = new Tone.Delay({ delayTime: t, maxDelay: 0.06 });
         // Tone.Filter clamps Q to units "positive" and would throw on a
@@ -1924,6 +1965,7 @@ function buildGraph({ meters = false, withVerb = true, withEcho = true, lazyVerb
         damp.connect(fb);
         fb.connect(dl);
         damp.connect(out);
+        gates.push([fb.gain, 0.86]);
       }
     }
     g.reverb = mono;
@@ -2537,11 +2579,41 @@ function playSampleHit(g, buffer, voice, time, gain) {
   level.gain.value = gain;
   src.connect(level);
   level.connect(g.sampleGains[voice].input);
+  const hit = { src, time };
+  g.hits?.add(hit); // the live graph's, so stop can take back the queued ones
   src.onended = () => {
+    g.hits?.delete(hit);
     src.disconnect();
     level.disconnect();
   };
   src.start(time);
+}
+
+// Take back every drum hit queued after `time`: the clock runs a quarter second
+// ahead, so at any moment the next one or two are already on their way. With
+// `ringing` the hits still sounding end there too, which clicks (see cut).
+const SYNTH_DRUMS = ["kick", "snare", "hat", "open", "clap", "perc"];
+function dropHits(g, time, ringing = false) {
+  for (const hit of g.hits) {
+    if (!ringing && hit.time <= time) continue;
+    try { hit.src.stop(Math.max(hit.time, time)); } catch {}
+  }
+  if (g.synthKitOn) {
+    for (const name of SYNTH_DRUMS) {
+      const env = g[name].envelope;
+      env.cancel(time);
+      if (!ringing) continue;
+      const release = env.release;
+      env.release = 0;
+      env.triggerRelease(time);
+      env.release = release;
+    }
+    // A queued kick's pitch sweep would bend the one still ringing.
+    g.kick.frequency.cancelAndHoldAtTime(time);
+  }
+  // The kicks that were taken back no longer duck anything.
+  g.musicDuck.gain.cancelAndHoldAtTime(time);
+  g.musicDuck.gain.linearRampToValueAtTime(1, time + 0.1);
 }
 
 // The hat choke: a closed hit ends whatever the open hat is still ringing,
@@ -2843,9 +2915,20 @@ export function createAudio(song) {
   // every device. Interactive events fire against the real clock instead; a
   // 5 ms nudge gives ramps a clean start point. (Web Audio clamps a
   // just-past start to "as soon as possible", so this can never drop a note.)
-  const tapTime = () => Tone.immediate() + 0.005;
+  //
+  // The floor is the door below: the first tap after coming back never lands
+  // while the last song is still being cleared out.
+  let doorReady = 0;
+  const tapTime = () => Math.max(Tone.immediate(), doorReady) + 0.005;
 
   const live = buildGraph({ meters: true, lazyVerb: true });
+  live.hits = new Set();
+  // The door: one gain between the live master and the speaker, at unity
+  // except while the app is left (D40). Exports build their own graph and
+  // never pass through it.
+  const door = new Tone.Gain(1).toDestination();
+  live.masterOut.disconnect(Tone.getDestination());
+  live.masterOut.connect(door);
 
   // Meter park: five waveform analysers tap the strips full-time, but their
   // buffers are only ever read while the mixer sheet is open. An analyser is
@@ -3349,6 +3432,7 @@ export function createAudio(song) {
 
   let playing = false;
   let inited = false;
+  let dropTake = null; // ends the open mic take, while there is one
 
   // Idle park: stopped, the chain still costs near-playback CPU (feedback
   // loops and LFOs defeat the browser's silence-skipping), so the context
@@ -3358,7 +3442,19 @@ export function createAudio(song) {
   // the suspended state.
   const IDLE_PARK_MS = 6000;
   let idleTimer = 0;
+  let parked = false; // our own suspend, with every tail already rung out
+  let left = false; // the door is shut
+  // False while the app is out of sight: a tap whose sound was still loading
+  // when the player left must not start playing to nobody.
   function wakeContext() {
+    if (document.hidden) return false;
+    parked = false;
+    if (left) {
+      left = false;
+      const at = Math.max(Tone.immediate(), doorReady);
+      door.gain.setValueAtTime(0, at);
+      door.gain.linearRampToValueAtTime(1, at + 0.005);
+    }
     clearTimeout(idleTimer);
     idleTimer = 0;
     const raw = Tone.getContext().rawContext;
@@ -3372,13 +3468,16 @@ export function createAudio(song) {
     // until the next play/stop cycle. The timer's own !playing check makes
     // this a no-op when play() follows immediately.
     if (!playing) parkContextSoon();
+    return true;
   }
-  function parkContextSoon() {
+  function parkContextSoon(ms = IDLE_PARK_MS) {
     clearTimeout(idleTimer);
     idleTimer = setTimeout(() => {
       const raw = Tone.getContext().rawContext;
-      if (!playing && raw.state === "running") raw.suspend();
-    }, IDLE_PARK_MS);
+      if (playing || raw.state !== "running") return;
+      raw.suspend();
+      parked = true;
+    }, ms);
   }
   // Arm the park at boot, not just after gestures. The wake/stop paths assume
   // a fresh context sits suspended until the first tap — but on an installed
@@ -3436,7 +3535,7 @@ export function createAudio(song) {
       }
     },
     play() {
-      wakeContext();
+      if (!wakeContext()) return;
       transport.start(PLAY_START_LEAD_TIME);
       playing = true;
       playingCb(true);
@@ -3458,6 +3557,7 @@ export function createAudio(song) {
       }
       try { live.halo?.triggerRelease(at); } catch {}
       try { live.sub.triggerRelease(at); } catch {}
+      dropHits(live, at);
       liveVoice.prev = null;
       liveVoice.prevAll = null;
       parkContextSoon();
@@ -3465,6 +3565,32 @@ export function createAudio(song) {
       for (const track of TRACK_KEYS) queuedTracks[track] = -1; // clear queues on stop
       queueEpoch += 1;
       scheduleVisual(() => visualCb({ type: "queue", activeScenes: activeScenes(), queuedTracks: getQueuedTracks(), queueEpoch }));
+    },
+    // The app was left: another app, a locked phone, a closed tab (D40). Stop
+    // alone is not enough here. The phone may freeze the page and its audio
+    // clock a moment later, with the pad's release and two seconds of room
+    // still inside, and they would come out on the next tap, hours on. So the
+    // output fades shut, everything behind it is thrown away, and the context
+    // goes to sleep. All of it is written on the audio clock, so it is right
+    // even when the page never gets to run another line.
+    leave() {
+      dropTake?.();
+      if (playing) this.stop();
+      if (!inited || parked || left) return;
+      left = true;
+      const at = tapTime();
+      const shut = at + 0.05;
+      door.gain.rampTo(0, 0.05, at);
+      for (const t of MELODIC_TRACKS) for (const layer of live.layers[t]) layer.cut(shut);
+      live.halo?.cut(shut);
+      live.sub.cut(shut);
+      dropHits(live, shut, true);
+      // 30 ms more for what is inside the short lines (the compressors' 6 ms,
+      // the room's 20 ms of pre-delay), then the two long ones are emptied.
+      doorReady = shut + 0.03;
+      live.echo.empty(doorReady);
+      live.emptyRoom?.(doorReady);
+      parkContextSoon(250);
     },
     // The voice scoreboard across all twelve layers: voices that exist right
     // now (sounding or scheduled), how many of those are sounding, and the
@@ -3581,20 +3707,16 @@ export function createAudio(song) {
       // Global groove lives on song.swing and is read live per trigger.
     },
     preview(ci, oct = 0) {
-      wakeContext();
-      preview(ci, oct);
+      if (wakeContext()) preview(ci, oct);
     },
     previewPcs(pcs, oct = 0) {
-      wakeContext();
-      previewPcs(pcs, oct);
+      if (wakeContext()) previewPcs(pcs, oct);
     },
     previewHit(v) {
-      wakeContext();
-      hitDrum(v, tapTime());
+      if (wakeContext()) hitDrum(v, tapTime());
     },
     previewNote(track, midi) {
-      wakeContext();
-      playNoteStack(track, [{ midi, len: 1, vel: 0.9 }], tapTime());
+      if (wakeContext()) playNoteStack(track, [{ midi, len: 1, vel: 0.9 }], tapTime());
     },
     // --- mixer. channelState is the only copy; `mix` is how the UI reads it
     // back, the same shape `patch` already has for devices. ---
@@ -3771,12 +3893,15 @@ export function createAudio(song) {
       const rec = new MediaRecorder(stream);
       const chunks = [];
       rec.ondataavailable = (e) => chunks.push(e.data);
+      let dropped = false;
       const done = new Promise((resolve, reject) => {
         rec.onerror = (e) => reject(e.error || new Error("recorder failed"));
         rec.onstop = async () => {
           try {
             stream.getTracks().forEach((t) => t.stop());
             session("playback");
+            dropTake = null;
+            if (dropped) throw new Error("dropped");
             const raw = await new Blob(chunks).arrayBuffer();
             const audioBuf = await Tone.getContext().rawContext.decodeAudioData(raw);
             const name = `mic ${voice}`;
@@ -3790,6 +3915,12 @@ export function createAudio(song) {
       });
       rec.start();
       const timer = setTimeout(() => rec.state !== "inactive" && rec.stop(), maxMs);
+      // Leaving the app closes the mic and keeps nothing.
+      dropTake = () => {
+        dropped = true;
+        clearTimeout(timer);
+        if (rec.state !== "inactive") rec.stop();
+      };
       return {
         done,
         stop() {

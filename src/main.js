@@ -1825,7 +1825,7 @@ function bindSceneCell(launch, sceneIndex) {
     const wasPlaying = audio.playing;
     audio.launchScene(sceneIndex);
     if (!wasPlaying) setPlaying(sceneIndex);
-    updatePlayBtn(true);
+    updatePlayBtn(audio.playing);
   });
 }
 
@@ -1840,7 +1840,7 @@ function openSceneOptions(sceneIndex) {
         await ensureStarted();
         audio.launchScene(sceneIndex);
         setPlaying(sceneIndex);
-        updatePlayBtn(true);
+        updatePlayBtn(audio.playing);
       }}),
       el("div", { class: "tfbtn", text: "Duplicate", onclick: () => {
         pushUndo();
@@ -2264,7 +2264,7 @@ function openClipProps(sceneIndex, track) {
             playingTracks[track] = sceneIndex;
             applyPlaying();
           }
-          updatePlayBtn(true);
+          updatePlayBtn(audio.playing);
         },
       }),
       el("div", { class: "tfbtn", text: "Edit", onclick: () => openEditor(sceneIndex, track) }),
@@ -3095,9 +3095,12 @@ function openMicCapture(voice) {
       big.classList.add("live");
       big.textContent = "● recording — tap to keep";
       status.textContent = "boom / psst / tss — it trims itself";
-      capture.done.then(() => {
+      // It ends by itself after 2.5 s, or when the app is left: keep it, or say
+      // why not.
+      const ended = () => {
         if (capture) keep();
-      }).catch(() => {});
+      };
+      capture.done.then(ended, ended);
     } catch {
       status.textContent = "mic blocked — allow microphone access and retry";
     }
@@ -5629,13 +5632,18 @@ function holdScreen() {
 }
 audio.onPlaying(holdScreen);
 
+// Leaving the app stops the song, and stops it clean (D40): whatever was
+// sounding, a tapped pad as much as the loop, is gone when you come back, and
+// one tap plays again.
+function leaveApp() {
+  audio.leave();
+  updatePlayBtn(audio.playing);
+}
 document.addEventListener("visibilitychange", () => {
-  if (document.hidden && audio.playing) {
-    audio.stop();
-    updatePlayBtn(false);
-  }
+  if (document.hidden) leaveApp();
   holdScreen();
 });
+window.addEventListener("pagehide", leaveApp);
 
 document.addEventListener("keydown", (e) => {
   if (e.code !== "Space" || e.repeat) return;
