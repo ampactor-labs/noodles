@@ -82,7 +82,8 @@ Xeon core (D31, measured with `npm run probe:render`).
   a four-bar phrase. Undo holds 40 whole-session snapshots, so ↶ undoes a roll.
 - **Files:** the song on the screen is saved as you go, and the next visit opens
   on it. Save a `.noodles` project to a file or the device, import `.mid`
-  files, and export WAV (the full mix, one file per track, or the loop) or a
+  files, and export WAV (the full mix, one file per track, or the loop; of the
+  scene you're on, every scene in order, or the arrangement) or a
   PNG of the chords engraved on a staff.
 
 ## Project layout

@@ -46,6 +46,10 @@ import {
   rollLine,
   arpLine,
   clipLengthBars,
+  gridArrangement,
+  normalizeSong,
+  TEMPO_MIN,
+  TEMPO_MAX,
 } from "./model.js";
 import { createAudio, KIT_NAMES, SAMPLE_KIT_NAMES, HARMONY_PRESET_NAMES, BASS_PRESET_NAMES, MELODY_PRESET_NAMES, CORNERS, colorNamesFor, dominantCorner, DRUM_BANKS, drumCornerNames, MASTER_DEFAULTS, MIX_DEFAULTS, TRACK_VOLUME_MIN_DB, TRACK_VOLUME_MAX_DB, clampTrackDb } from "./audio.js";
 import { createCircleView } from "./circle.js";
@@ -479,8 +483,6 @@ let humanVal;
 let keyBtnEl;
 let keyBtnName;
 let keyGlyphEl;
-const TEMPO_MIN = 40;
-const TEMPO_MAX = 220;
 
 async function togglePlayback() {
   await ensureStarted();
@@ -544,6 +546,7 @@ function renderTransport() {
   renderFooter();
 }
 
+const keyName = () => [document.createTextNode(keyDisplayName(song.key, song.scale)), el("small", { text: song.scale })];
 function renderFooter() {
   if (!footer) return;
   if (!footer.childElementCount) {
@@ -609,7 +612,7 @@ function renderFooter() {
     ]);
 
     keyGlyphEl = el("canvas", { class: "keyglyph" });
-    keyBtnName = el("span", { class: "keybtn-name", html: `${keyDisplayName(song.key, song.scale)}<small>${song.scale}</small>` });
+    keyBtnName = el("span", { class: "keybtn-name" }, keyName());
     keyBtnEl = el(
       "div",
       {
@@ -634,7 +637,7 @@ function renderFooter() {
     if (grooveVal) grooveVal.textContent = Math.round(song.swing * 100) + "%";
     if (humanSlider) humanSlider.value = String(song.humanize || 0);
     if (humanVal) humanVal.textContent = Math.round((song.humanize || 0) * 100) + "%";
-    if (keyBtnName) keyBtnName.innerHTML = `${keyDisplayName(song.key, song.scale)}<small>${song.scale}</small>`;
+    if (keyBtnName) keyBtnName.replaceChildren(...keyName());
     if (keyGlyphEl) drawKeyGlyph(keyGlyphEl);
   }
 }
@@ -705,7 +708,7 @@ function openAboutSheet() {
     k("\u25cf record", "arm it in the top bar and jam: scene changes and mute moves write into the timeline, and the hatched bars play silent everywhere, exports included."),
 
     label("keep it"),
-    p("noodles opens on the song you left. Rolling a new one replaces it, so keep a song on purpose when you want it back: File saves the project to a file or keeps it on this device, and exports a WAV (master or four stems, named for your key) through the full studio chain. What you hear live IS the export chain: same compressors, same room, same everything. Staff PNG engraves your chord line onto real staff paper, ready to send to whoever's teaching you. Samples and mouth-drums stay on this device between visits. And you can write a dare into File before saving: the words travel with the project and greet whoever loads it. Nothing checks, nothing grades; the dare is between you two."),
+    p("noodles opens on the song you left. Rolling a new one replaces it, so keep a song on purpose when you want it back: File saves the project to a file or keeps it on this device, and exports a WAV (master or four stems, named for your key) through the full studio chain: the scene you're on, every scene in order, or your arrangement. What you hear live IS the export chain: same compressors, same room, same everything. Staff PNG engraves your chord line onto real staff paper, ready to send to whoever's teaching you. Samples and mouth-drums stay on this device between visits. And you can write a dare into File before saving: the words travel with the project and greet whoever loads it. Nothing checks, nothing grades; the dare is between you two."),
     p("Install it and noodles leaves the browser behind: full screen, its own icon, and everything (sounds, samples, exports) works with no signal at all."),
 
     label("the theory, if you want it"),
@@ -4915,28 +4918,13 @@ function restoreMix(mix = {}) {
 
 function applyProject(rawProject, { reopen = false } = {}) {
   const project = rawProject?.schema === PROJECT_SCHEMA ? rawProject : { song: rawProject };
-  const nextSong = structuredClone(project.song);
-  if (!nextSong || !Array.isArray(nextSong.scenes) || !nextSong.scenes.length) {
-    throw new Error("Not a valid Noodles project.");
-  }
-  nextSong.scenes.forEach(normalizeScene);
-  if (!nextSong.arrangement) nextSong.arrangement = {};
-  for (const t of TRACKS) if (!Array.isArray(nextSong.arrangement[t.key])) nextSong.arrangement[t.key] = [];
-  if (!nextSong.loop) nextSong.loop = { on: false, start: 0, len: 4 };
-  if (!nextSong.trackSwing || typeof nextSong.trackSwing !== "object") nextSong.trackSwing = {};
-  if (!nextSong.laneNudge || typeof nextSong.laneNudge !== "object") nextSong.laneNudge = {};
-  if (!nextSong.mutes || typeof nextSong.mutes !== "object") nextSong.mutes = {};
-  for (const t of TRACKS) if (nextSong.mutes[t.key] && !Array.isArray(nextSong.mutes[t.key])) nextSong.mutes[t.key] = [];
-  if (!Number.isFinite(Number(nextSong.tempo))) nextSong.tempo = 92;
-  if (!Number.isFinite(Number(nextSong.key))) nextSong.key = 0;
-  if (!nextSong.scale) nextSong.scale = "major";
-
+  const nextSong = normalizeSong(project.song);
   if (!reopen) pushUndo(); // nothing of yours is on the screen yet at startup
   for (const key of Object.keys(song)) delete song[key];
   Object.assign(song, nextSong);
   continueSceneTags(song.scenes);
-  restoreMix(project.mix);
-  restoreDevices(project.devices);
+  restoreMix(project.mix || {});
+  restoreDevices(project.devices || {});
   startFromTheTop();
   refreshAll();
   if (reopen) return;
@@ -4956,6 +4944,18 @@ function showDareBanner(text) {
   document.getElementById("app").appendChild(card);
 }
 
+// Loading a song closes whatever was open, the File sheet included, and the
+// word on how it went used to be written into that closed sheet. Open it again
+// and say it there.
+function showLoaded(text, report = []) {
+  openExport();
+  expStatusEl.textContent = text;
+  if (!report.length) return;
+  expStatusEl.after(
+    el("div", { class: "exp-status import-report", style: "white-space:pre-line;opacity:.75" }, [document.createTextNode(report.join("\n"))])
+  );
+}
+
 async function loadProjectFile(file, status) {
   if (!file) return;
   try {
@@ -4966,19 +4966,13 @@ async function loadProjectFile(file, status) {
       const { importMidi } = await import("./midi.js");
       const { project, summary, report } = importMidi(await file.arrayBuffer());
       applyProject(project);
-      status.textContent = summary;
       // The honest ledger: what the grid could not hold, in plain lines under
       // the status. Imports must say what they cost — nothing silent.
-      status.parentElement?.querySelector(".import-report")?.remove();
-      if (report.length) {
-        status.parentElement?.appendChild(
-          el("div", { class: "exp-status import-report", style: "white-space:pre-line;opacity:.75" }, [document.createTextNode(report.join("\n"))])
-        );
-      }
+      showLoaded(summary, report);
       return;
     }
     applyProject(JSON.parse(await file.text()));
-    status.textContent = "Project loaded";
+    showLoaded(`${file.name} loaded`);
   } catch (e) {
     status.textContent = "Load failed: " + e.message;
   }
@@ -5063,7 +5057,7 @@ function loadLocalProject(status) {
       return;
     }
     applyProject(JSON.parse(raw));
-    status.textContent = "Loaded from this device";
+    showLoaded("Loaded from this device");
   } catch (e) {
     status.textContent = "Load failed: " + e.message;
   }
@@ -5158,6 +5152,22 @@ function offerSave(blob, name, label) {
   if (expLinksEl?.isConnected) expLinksEl.lastElementChild?.scrollIntoView({ block: "nearest" });
 }
 
+// What the master and the stems render. From the grid that's the grid: the
+// scene you're on or every scene in order, repeated as often as you ask. They
+// used to render the arrangement whatever you were looking at, which after a
+// roll is four bars of scene one.
+const EXPORT_TIMES = [1, 2, 4, 8, 16];
+let exportWhat = null; // 'scene' | 'all' | 'arrangement'; null = the view you're in
+let exportTimes = 4;
+function exportPlan() {
+  const what = exportWhat || (view === "arrangement" ? "arrangement" : "scene");
+  if (what === "arrangement") return { what, bars: arrangeLength(song) };
+  const row = (i) => Object.fromEntries(TRACKS.map((t) => [t.key, i]));
+  const heard = TRACKS.some((t) => playingTracks[t.key] >= 0) ? { ...playingTracks } : row(Math.max(0, playingScene));
+  const rows = what === "all" ? song.scenes.map((_, i) => row(i)) : [heard];
+  return { what, ...gridArrangement(song, rows, exportTimes) };
+}
+
 async function doExport(mode) {
   if (exporting) return;
   exporting = true;
@@ -5175,6 +5185,13 @@ async function doExport(mode) {
   const ready = { loop: "Seamless loop ready", master: "Master ready", stems: "Stems ready" }[mode];
   try {
     const from = audio.renderSource(); // the song as it was at the tap, for every file
+    let length = {};
+    if (mode !== "loop") {
+      const plan = exportPlan();
+      length = { bars: plan.bars };
+      // The mute lanes belong to the timeline, so the grid leaves them behind.
+      if (plan.arrangement) Object.assign(from.song, { arrangement: plan.arrangement, mutes: {} });
+    }
     for (const [i, job] of jobs.entries()) {
       // The render is nearly all of the wait; packing the file is the last sliver.
       const show = (f) => {
@@ -5184,7 +5201,7 @@ async function doExport(mode) {
       };
       show(0);
       expBarEl?.isConnected && expBarEl.scrollIntoView({ block: "nearest" });
-      const buf = await audio.renderOffline(job.solo || null, { ...job.opts, from, onProgress: (f) => show(f * 0.96) });
+      const buf = await audio.renderOffline(job.solo || null, { ...job.opts, ...length, from, onProgress: (f) => show(f * 0.96) });
       const wav = await encodeWav(buf, (f) => show(0.96 + 0.04 * f));
       offerSave(wav, `noodles-${keySlug}${job.file}.wav`, job.label);
     }
@@ -5238,6 +5255,43 @@ function exportStaffPng() {
     offerSave(blob, `noodles-${keySlug}-staff.png`, "Save staff PNG");
     setExportStatus("Engraving ready — tap to save:");
   }, "image/png");
+}
+
+// The picker over the render buttons: what, how many times, and how long the
+// file will be before you wait for it.
+function exportChooser() {
+  const box = el("div", { class: "exp-what" });
+  const paint = () => {
+    const plan = exportPlan();
+    const pickWhat = (what, label) =>
+      choice(label, plan.what === what, () => {
+        exportWhat = what;
+        paint();
+      }, { "data-action": `export-what-${what}` });
+    const step = (d) => {
+      const i = EXPORT_TIMES.indexOf(exportTimes) + d;
+      exportTimes = EXPORT_TIMES[Math.max(0, Math.min(EXPORT_TIMES.length - 1, i))];
+      paint();
+    };
+    const sec = Math.round((plan.bars * 240) / song.tempo);
+    const length = `${plan.bars} bar${plan.bars === 1 ? "" : "s"} · ${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, "0")}`;
+    const times = el("div", { class: "numrow" }, [
+      el("div", { class: "choice stepper", text: "−", onclick: () => step(-1) }),
+      el("div", { class: "numval", text: `each ×${exportTimes} · ${length}` }),
+      el("div", { class: "choice stepper", text: "+", onclick: () => step(1) }),
+    ]);
+    if (plan.what === "scene") times.children[1].textContent = `×${exportTimes} · ${length}`;
+    box.replaceChildren(
+      el("div", { class: "choicegrid three" }, [
+        pickWhat("scene", "This scene"),
+        pickWhat("all", "All scenes"),
+        pickWhat("arrangement", "Arrangement"),
+      ]),
+      plan.what === "arrangement" ? el("div", { class: "numval", text: length }) : times
+    );
+  };
+  paint();
+  return box;
 }
 
 function openExport() {
@@ -5308,6 +5362,7 @@ function openExport() {
       onclick: () => doExport("loop"),
     }));
   }
+  audioSection.push(exportChooser());
   audioSection.push(el("div", { class: "exp-grid" }, [
     el("div", { class: "exp-btn", text: "\uD83C\uDFB5  Master WAV", "data-action": "export-master-wav", onclick: () => doExport("master") }),
     el("div", { class: "exp-btn", text: "\uD83C\uDFDA  Stems (4\u00d7)", "data-action": "export-stems", onclick: () => doExport("stems") }),
