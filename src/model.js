@@ -1797,9 +1797,112 @@ function makeVariationScene(a, vibe) {
 
 export function cloneScene(scene) {
   const cloned = makeScene(scene.harmony, scene.drums, scene.melody, scene.bass, scene.motion, scene.steps);
+  cloned.harmonyRate = scene.harmonyRate === 2 ? 2 : 1;
   cloned.launch = cloneLaunch(scene.launch);
   cloned.harmonyOct = scene.harmonyOct || 0;
   return cloned;
+}
+
+// One clip back to nothing, at the shape a new blank clip has: every bar of
+// it, its ride, its length and its launch settings.
+export function emptyClip(scene, track) {
+  if (track === "harmony") {
+    scene.harmony = [];
+    scene.harmonyRate = 1;
+    scene.harmonyOct = 0;
+  } else {
+    if (track === "drums") for (const v of DRUM_VOICES) scene.drums[v] = normalizeDrumLane();
+    else scene[track] = normalizeNoteLane();
+    scene.steps = { ...normalizeSteps(scene.steps), [track]: 16 };
+  }
+  if (scene.motion) delete scene.motion[track];
+  ensureLaunchSettings(scene)[track] = defaultLaunch(track);
+}
+
+// The piano roll's own 🎲: a fresh line from the player this song hired, over
+// the chords this clip will sound under, at the clip's own length. It used to
+// scatter random scale notes that never looked at the chords.
+export function rollLine(scene, track, vibe = null) {
+  const v = GROOVES[vibe?.groove] && vibe.melodyBase != null ? vibe : rollVibe();
+  const steps = stepsFor(scene, track);
+  const bars = Math.max(1, Math.ceil(steps / 16));
+  const perBar = Array.from({ length: bars }, (_, b) => (scene.harmony?.length ? scene.harmony[harmonyIndexAt(scene, b)] : 0));
+  if (track === "melody") return normalizeNoteLane(magicMelody(v, perBar, bars, steps));
+  // A lane shorter than the progression can't walk it, so it pedals.
+  const walks = steps >= 16 && bars >= clipLengthBars(scene, "harmony");
+  const line = walks
+    ? magicBassFollow(v, perBar, scene.drums?.kick, pickW(GROOVES[v.groove].bass))
+    : magicBass({ ...v, bassStyle: null }, Math.min(16, steps));
+  const out = Array.from({ length: steps }, (_, s) => line[s % line.length]);
+  // Never dead air: a two-step loop has no offbeat for an offbeat player.
+  if (!out.some(Boolean)) out[0] = magicBass({ ...v, bassStyle: "drone" }, 16)[0];
+  return normalizeNoteLane(out);
+}
+
+// Chord tones climbing in 8ths, each half bar starting over on the chord that
+// sounds there: root, third, fifth, then the seventh or the root on top.
+export function arpLine(scene, track, steps) {
+  const lane = new Array(steps).fill(null);
+  for (let s = 0; s < steps; s += 2) {
+    const entry = scene.harmony?.length ? scene.harmony[harmonyIndexAt(scene, Math.floor(s / 16), s % 16)] : 0;
+    const tones = [];
+    let floor = track === "bass" ? 36 : 60; // C2, C4
+    for (const pc of harmonyChord(entry).pcs.slice(0, 4)) {
+      const midi = floor + ((((pc - floor) % 12) + 12) % 12);
+      tones.push(midi);
+      floor = midi + 1;
+    }
+    if (tones.length < 4) tones.push(tones[0] + 12);
+    lane[s] = [{ midi: tones[(s / 2) % 4], len: 2, vel: s % 8 === 0 ? 0.9 : 0.8 }];
+  }
+  return normalizeNoteLane(lane);
+}
+
+// The whole song to another key or scale, by degree: the third stays the
+// third. In a new key that's a plain transposition; in a new scale the third
+// of C major (E) becomes the third of C minor (E flat) and still sits on its
+// chord, where snapping to the nearest note above handed it an F. It covers
+// every bar of every lane, and undoes itself exactly on the way back.
+//
+// `keep` names lanes whose numbers aren't pitches (chops), which stay put.
+export function moveKey(song, key, scale, { keep = [] } = {}) {
+  const from = SCALES[song.scale] || SCALES.major;
+  const fromKey = song.key;
+  const delta = key - fromKey;
+  song.key = ((key % 12) + 12) % 12;
+  song.scale = SCALES[scale] ? scale : song.scale;
+  const to = SCALES[song.scale];
+  setScaleContext(song.key, song.scale);
+  const degreeOf = (pc) => from.indexOf((((pc - fromKey) % 12) + 12) % 12);
+  // A note from outside the scale has no degree to follow; it moves by the
+  // same distance and lands on the nearest note the grid can show.
+  const move = (midi) => {
+    const d = degreeOf(midi);
+    return d < 0 ? snapToScale(midi + delta) : midi + delta + to[d] - from[d];
+  };
+  for (const sc of song.scenes) {
+    for (const track of ["bass", "melody"]) {
+      if (keep.includes(track)) continue;
+      sc[track] = sc[track].map((slot) => {
+        const seen = new Set();
+        const notes = noteSlot(slot)
+          .map((n) => ({ ...n, midi: move(n.midi) }))
+          .filter((n) => !seen.has(n.midi) && seen.add(n.midi));
+        return notes.length ? notes : null;
+      });
+    }
+    // Stored degrees follow by themselves. A stored stack (a 7th, a slash
+    // chord) made of scale tones follows the same way, tone by tone, so I7
+    // stays the I7 of the new scale. A borrowed chord isn't in the scale to
+    // begin with: it rides the transposition, so a flat VI stays a flat VI.
+    sc.harmony = sc.harmony.map((e) => {
+      if (typeof e === "number") return e;
+      const degrees = e.pcs.map(degreeOf);
+      const diatonic = degrees.every((d) => d >= 0);
+      const pcs = e.pcs.map((p, i) => (((diatonic ? song.key + to[degrees[i]] : p + delta) % 12) + 12) % 12);
+      return { ...e, pcs };
+    });
+  }
 }
 
 // --- Scale helpers for the piano roll (current key + scale) ---
