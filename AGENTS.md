@@ -258,7 +258,10 @@ a key/scale change or an undo (and re-applies `setScaleContext`). Anything that 
 removes scenes ends in `followScenes(to)`, and anything that swaps the whole song in
 `startFromTheTop()`: the engine keeps its own scene index per track, and one pointing at a scene
 that's gone plays silence. The song **autosaves** (`noodles:autosave`) once touched and reopens on
-the next visit; clear that key to get a cold open while testing (D36).
+the next visit; clear that key to get a cold open while testing (D36). An undo redraws the open
+sheet instead of closing it when its opener set `sheetAgain`; `editor.keep` carries the selected
+chord, the picked lane and the scroll position across that redraw (D37). Key and scale changes go
+through `moveKey` in the model, never a loop over steps: lanes run to 64.
 
 **`index.html`** — the dark Ableton-style CSS and the shell: `#transport`, `#session`,
 `#arrangement`, `#scrim`, `#sheet`. Colors are per-track. `vite.config.js` targets `esnext`.

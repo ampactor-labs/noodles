@@ -1045,3 +1045,32 @@ screen timeout.
   index, so undoing the scene you were hearing left the stop button lit over
   silence. A track now lands on a scene that exists, and a whole new song (a
   roll, a load) starts at its first scene, bar one.
+
+### D37 — A key or scale change moves everything, by degree, and undo works where you are
+
+From the December audit. Changing the key or scale rewrote only the first
+bar of the bass and melody, so since every roll went to four bars (D21) three
+bars in four kept playing in the old key. Slash chords lost their chosen
+bass, and stored 7ths and 9ths stayed in the old scale.
+
+- **Notes keep their degree** (`moveKey`). Every bar of every lane moves. In
+  a new scale the third of C major becomes the third of C minor and stays on
+  its chord; the old rule, "nearest scale note, looking up first", turned
+  that E into an F over a C minor chord. Trying a scale and going back gives
+  you the same song, which snapping never did. Notes from outside the scale
+  have no degree and still snap, because the grid has no row to show them on.
+- **A stored stack made of scale tones follows the scale; a borrowed chord
+  rides the transposition.** I7 becomes the I7 of the new scale, and a flat
+  VI stays a flat VI. Inversions survive both.
+- **The piano roll's 🎲 and Arp read the chords.** The dice asks the player
+  the song hired for a fresh line over this clip's progression, at this
+  clip's length, where it used to scatter random scale notes. The arp climbs
+  each bar's own chord from C4 (C2 for the bass) and grows a one-bar clip to
+  the length of the progression; it used to squeeze all four chords into bar
+  one, down where nothing can be heard.
+- **Undo and redo work with an editor open.** The first press used to be
+  spent on closing it. The editor, sound sheet or mixer now stays up and
+  redraws over the restored song, on the same bar, chord and scroll position
+  (`sheetAgain`, set by each opener that can be redrawn).
+- **Delete Clip deletes the clip**: all its bars, its ride, its length and its
+  launch settings, not only bar one.

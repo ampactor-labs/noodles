@@ -23,7 +23,6 @@ import {
   scaleNotes,
   noteName,
   setScaleContext,
-  snapToScale,
   makeMagicScene,
   rollDrumPhrase,
   stepsFor,
@@ -42,6 +41,11 @@ import {
   sceneAfter,
   queueAfter,
   continueSceneTags,
+  moveKey,
+  emptyClip,
+  rollLine,
+  arpLine,
+  clipLengthBars,
 } from "./model.js";
 import { createAudio, KIT_NAMES, SAMPLE_KIT_NAMES, HARMONY_PRESET_NAMES, BASS_PRESET_NAMES, MELODY_PRESET_NAMES, CORNERS, colorNamesFor, dominantCorner, DRUM_BANKS, drumCornerNames, MASTER_DEFAULTS, MIX_DEFAULTS, TRACK_VOLUME_MIN_DB, TRACK_VOLUME_MAX_DB, clampTrackDb } from "./audio.js";
 import { createCircleView } from "./circle.js";
@@ -307,7 +311,7 @@ function circleDoorMode(tonicPc, scaleName) {
   updateCircleChrome();
   // A mode change from the editor's own wheel: rebuild the open editor so
   // slots, staff, and wheel all speak the new names.
-  if (editor?.track === "harmony") openEditor(editor.scene, editor.track);
+  if (editor?.track === "harmony") openEditor(editor.scene, editor.track, editor.keep);
 }
 const circleView = createCircleView({
   song,
@@ -376,11 +380,11 @@ function commitUndo(pre) {
 function pushUndo() {
   commitUndo(snapshot());
 }
-function refreshAll() {
+function refreshAll({ keepSheet = false } = {}) {
   setScaleContext(song.key, song.scale);
   audio.setTempo(song.tempo);
   audio.setSwing(song.swing);
-  closeEditor();
+  if (!keepSheet) closeEditor();
   renderTransport();
   renderSession();
   if (view === "arrangement") renderArrangement();
@@ -417,7 +421,16 @@ function restoreSnap(s) {
   if (s.master && !sameEngineState(s.master, audio.master())) audio.setMaster(s.master);
   selClip = null;
   followScenes();
-  refreshAll();
+  // Undo is most use while you're editing, so an open editor or sound sheet
+  // stays up and draws itself again over the restored song. Anything else
+  // (and a clip whose scene is gone) closes.
+  const again = sheetAgain;
+  const top = sheet.querySelector(".editor-scroll")?.scrollTop || 0;
+  refreshAll({ keepSheet: !!again });
+  if (!again) return;
+  if (again({ top }) === false) return closeEditor();
+  const scroll = sheet.querySelector(".editor-scroll");
+  if (scroll) scroll.scrollTop = top;
 }
 // The scene list changed shape: the engine moves any track that was playing a
 // scene that's gone onto one that exists, and the grid's own idea of what's
@@ -1330,6 +1343,7 @@ function updateCircleChrome() {
 function openCircleSheet() {
   resetSheet("#e8b84b");
   sheetId = "circle";
+  sheetAgain = openCircleSheet;
   const armBtn = el("div", {
     class: "close circle-arm" + (circleArmed ? " on" : ""),
     text: "●",
@@ -1587,27 +1601,10 @@ function startFromTheTop() {
   audio.scenesChanged({ restart: true });
 }
 
-// Change the global key/scale; harmony follows automatically (it's degree-based),
-// and bass/melody are transposed + re-snapped so the whole song stays in key.
+// Change the global key/scale: everything moves by scale degree (moveKey).
 function applyKeyScale(key, scale) {
-  const delta = key - song.key;
-  song.key = ((key % 12) + 12) % 12;
-  song.scale = scale;
-  setScaleContext(song.key, song.scale);
-  const melodyIsChops = audio.patch("melody").source === "chops";
-  for (const sc of song.scenes) {
-    for (const trk of ["bass", "melody"]) {
-      // Chops rows are slice indices, not pitches — key travel leaves them be.
-      if (trk === "melody" && melodyIsChops) continue;
-      for (let s = 0; s < 16; s++) {
-        for (const n of noteSlot(sc[trk][s])) n.midi = snapToScale(n.midi + delta);
-      }
-    }
-    // Borrowed chords ride the same transposition, so a ♭VI stays a ♭VI.
-    sc.harmony = sc.harmony.map((e) =>
-      typeof e === "number" ? e : { pcs: e.pcs.map((p) => ((p + delta) % 12 + 12) % 12) }
-    );
-  }
+  // Chops rows are slice indices, not pitches — key travel leaves them be.
+  moveKey(song, key, scale, { keep: audio.patch("melody").source === "chops" ? ["melody"] : [] });
 }
 
 // The circle's commit path: same transpose as ever, but the sheet stays up —
@@ -1625,7 +1622,7 @@ function circleKeyScale(key, scale) {
   updateCircleChrome();
   // Travel from the editor's own wheel: rebuild the open editor so slots,
   // staff, threads, and wheel all speak the new key.
-  if (editor?.track === "harmony") openEditor(editor.scene, editor.track);
+  if (editor?.track === "harmony") openEditor(editor.scene, editor.track, editor.keep);
 }
 
 // ---------------------------------------------------------------------------
@@ -2071,12 +2068,15 @@ let suppressOutsideClick = false;
 // pointerdown and its click reopened the same sheet — a full close+reopen
 // animation for a tap that should change nothing.
 let sheetId = null;
+// How to draw the open sheet again after an undo, or null for one that should
+// just close. An opener sets it right after resetSheet, which clears it.
+let sheetAgain = null;
 
 scrim.addEventListener("click", closeEditor);
 document.addEventListener("pointerdown", (e) => {
   if (!sheet.classList.contains("open")) return;
   if (sheet.contains(e.target)) return;
-  if (e.target.closest(".tbtn.play")) return;
+  if (e.target.closest(".tbtn.play, .tbtn.undo, .tbtn.redo")) return; // these act on what's open
 
   // The button for the view that is already open is a no-op, not a
   // close-then-reopen. The scrim sits over every view button (only the
@@ -2106,10 +2106,14 @@ document.addEventListener("click", (e) => {
   e.stopPropagation();
 }, true);
 
-function openEditor(sceneIndex, track) {
+// `keep` is where the hand was, carried across a redraw: the selected chord,
+// the picked lane, and `top`, the scroll position to hold.
+function openEditor(sceneIndex, track, keep = {}) {
   const scene = song.scenes[sceneIndex];
+  if (!scene) return false;
   resetSheet(trackColor(track));
-  editor = { scene: sceneIndex, track, moveCursor: null };
+  editor = { scene: sceneIndex, track, moveCursor: null, keep: { ...keep } };
+  sheetAgain = ({ top }) => openEditor(sceneIndex, track, { ...editor.keep, top });
 
   const title = track === "drums" ? "Drum Rack" : track === "harmony" ? "Chords" : "Piano Roll";
   sheet.appendChild(
@@ -2136,6 +2140,7 @@ function closeEditor() {
   audio.setMetersActive(false); // park the analyser taps with the meter loop
   audio.setMorphLive(null);
   audio.disarmMotion();
+  sheetAgain = null;
   scrim.classList.remove("open");
   sheet.classList.remove("open");
 }
@@ -2149,6 +2154,7 @@ function resetSheet(color) {
   editorCircle = null;
   editor = null;
   sheetId = null;
+  sheetAgain = null;
   cancelAnimationFrame(mixerRAF);
   mixerRAF = 0;
   audio.setMetersActive(false); // park the analyser taps with the meter loop
@@ -2182,6 +2188,7 @@ function openClipProps(sceneIndex, track) {
   const launch = clipLaunch(scene, track);
   const meta = TRACKS.find((t) => t.key === track);
   resetSheet(meta.color);
+  sheetAgain = () => (song.scenes[sceneIndex] ? openClipProps(sceneIndex, track) : false);
 
   const setLaunch = (patch) => {
     const changed = Object.entries(patch).some(([k, v]) => launch[k] !== v);
@@ -2274,13 +2281,7 @@ function openClipProps(sceneIndex, track) {
         text: "Delete Clip",
         onclick: () => {
           pushUndo();
-          if (track === "drums") {
-            for (const v of DRUM_VOICES) for (let s = 0; s < 16; s++) scene.drums[v][s] = false;
-          } else if (track === "melody" || track === "bass") {
-            for (let s = 0; s < 16; s++) scene[track][s] = null;
-          } else if (track === "harmony") {
-            scene.harmony = [];
-          }
+          emptyClip(scene, track);
           closeEditor();
           renderSession();
         },
@@ -2558,6 +2559,7 @@ function openTrackOptions(track) {
   const meta = TRACKS.find((t) => t.key === track);
   if (!meta) return;
   resetSheet(meta.color);
+  sheetAgain = () => openTrackOptions(track);
   const trackChoice = (kind, label) =>
     el("div", {
       class: `choice track-choice ${trackMix(track)[kind] ? "on" : ""}`,
@@ -2592,6 +2594,7 @@ function openTrackOptions(track) {
 function openMixer(focusTrack = null) {
   resetSheet("#8a8a90");
   sheetId = "mixer";
+  sheetAgain = () => openMixer();
   sheet.appendChild(
     sheetBar("Mixer", "levels · sends · devices", {
       buttons: [el("div", { class: "close", style: "font-size:11px;padding:5px 7px", text: "Reset", onclick: () => { resetAllMix(); openMixer(focusTrack); } })],
@@ -2704,6 +2707,7 @@ function openMixer(focusTrack = null) {
 function openMasterSheet() {
   resetSheet("#d2d2d4");
   sheetId = "master";
+  sheetAgain = openMasterSheet;
   sheet.appendChild(sheetBar("Master", "the mix bus"));
   const body = el("div", { class: "editor-scroll" });
   sheet.appendChild(body);
@@ -2752,6 +2756,7 @@ function openSoundSheet(track) {
   const meta = TRACKS.find((t) => t.key === track);
   resetSheet(meta.color);
   sheetId = `sound:${track}`;
+  sheetAgain = () => openSoundSheet(track);
   audio.setMorphLive(track);
   // Motion capture: arm ●, play, and perform on the pad — the ride is written
   // into the playing scene's lanes, quantized to 16ths, and loops from then on.
@@ -3328,9 +3333,9 @@ function buildDrumEditor(scene) {
 
   // .drums variant: match the 54px pad column so bars sit under their steps.
   // Same lane picker as the piano editors: velocity or a captured ride.
-  let laneParam = "vel";
-  let laneBar = 0;
   const laneParams = () => ["vel", ...Object.keys(scene.motion?.drums || {})];
+  let laneParam = laneParams().includes(editor.keep.laneParam) ? editor.keep.laneParam : "vel";
+  let laneBar = editor.keep.laneBar || 0;
   const vlane = el("div", { class: "vlane drums" });
   const vbars = [];
   const vkey = el("div", {
@@ -3374,6 +3379,7 @@ function buildDrumEditor(scene) {
   const laneCtl = el("div", { class: "lane-ctl" }, [barChips, clearChip]);
   sheet.appendChild(laneCtl);
   function laneChrome() {
+    if (editor) Object.assign(editor.keep, { laneParam, laneBar });
     vkey.textContent = laneParam;
     vkey.classList.toggle("on", laneParam !== "vel");
     laneCtl.style.display = laneParam === "vel" ? "none" : "";
@@ -3539,11 +3545,6 @@ function buildPianoEditor(sceneIndex, scene, track) {
   const tc = trackColor(track);
 
   // One-tap transforms.
-  const pcToMidi = (pc, base) => {
-    let m = base - (((base % 12) + 12) % 12) + (((pc % 12) + 12) % 12);
-    while (m < base) m += 12;
-    return m;
-  };
   const applyTf = (fn) => {
     pushUndo();
     fn();
@@ -3555,17 +3556,20 @@ function buildPianoEditor(sceneIndex, scene, track) {
     el("div", {
       class: "tfbtn",
       text: "Arp",
-      onclick: () =>
-        applyTf(() => {
-          for (let b = 0; b < 4; b++) {
-            const ch = harmonyChord(scene.harmony[b % scene.harmony.length]);
-            for (let k = 0; k < 4; k++) {
-              let midi = pcToMidi(ch.pcs[k % 3], cfg.base);
-              if (k === 3) midi += 12;
-              setNoteSlot(lane, b * 4 + k, [{ midi, len: 1, vel: 0.85 }]);
-            }
-          }
-        }),
+      onclick: () => {
+        pushUndo();
+        // A one-bar clip under a longer progression grows to it, so every
+        // chord gets its own bar of arp instead of looping the first one.
+        const len = stepsFor(scene, track);
+        const next = len === 16 && !chops ? 16 * Math.min(4, clipLengthBars(scene, "harmony")) : len;
+        scene.steps[track] = next;
+        const line = arpLine(scene, track, next);
+        // Chops rows are slices: the arp climbs through those.
+        if (chops) line.forEach((slot, s) => slot?.forEach((n) => (n.midi = 60 + ((s / 2) % chops.count))));
+        for (let s = 0; s < next; s++) lane[s] = line[s] || null;
+        openEditor(sceneIndex, track);
+        refreshClip(sceneIndex, track);
+      },
     }),
     el("div", { class: "tfbtn", text: "Oct−", onclick: () => applyTf(() => { for (let s = 0; s < lane.length; s++) for (const n of noteSlot(lane[s])) n.midi -= 12; }) }),
     el("div", { class: "tfbtn", text: "Oct+", onclick: () => applyTf(() => { for (let s = 0; s < lane.length; s++) for (const n of noteSlot(lane[s])) n.midi += 12; }) }),
@@ -3579,24 +3583,9 @@ function buildPianoEditor(sceneIndex, scene, track) {
       text: "🎲",
       onclick: () =>
         applyTf(() => {
-          // Roll inside one 2-octave in-scale window (14 notes = base..B+2oct),
-          // placed low for bass and mid for melody — the full cfg.rows range
-          // scattered notes across eight octaves, which never sounded like a
-          // line. Windows sit between octave 2 and octave 5.
-          const base = pick(track === "bass" ? [36, 48] : [48, 60]);
-          const ns = scaleNotes(base, 14);
-          for (let s = 0; s < Math.max(16, stepsFor(scene, track)); s++) {
-            if (Math.random() >= 0.5) {
-              lane[s] = null;
-              continue;
-            }
-            const count = track === "melody" && Math.random() < 0.22 ? 2 + Math.floor(Math.random() * 2) : 1;
-            const notes = [];
-            for (let i = 0; i < count; i++) {
-              notes.push({ midi: ns[Math.floor(Math.random() * ns.length)], len: 1, vel: 0.6 + Math.random() * 0.4 });
-            }
-            setNoteSlot(lane, s, notes);
-          }
+          const line = rollLine(scene, track, song.vibe);
+          if (chops) line.forEach((slot) => slot?.forEach((n) => (n.midi = 60 + Math.floor(Math.random() * chops.count))));
+          for (let s = 0; s < stepsFor(scene, track); s++) lane[s] = line[s] || null;
         }),
     }),
     el("div", { class: "tfbtn", text: "Clear", onclick: () => applyTf(() => { for (let s = 0; s < lane.length; s++) lane[s] = null; }) }),
@@ -3785,9 +3774,9 @@ function buildPianoEditor(sceneIndex, scene, track) {
   // The lane below the grid, with a picker (D5's second half): velocity, or
   // any motion ride the ● captured — tap the label to cycle, chips pick the
   // bar of a long lane, ✕ clears the picked ride.
-  let laneParam = "vel";
-  let laneBar = 0;
   const laneParams = () => ["vel", ...Object.keys(scene.motion?.[track] || {})];
+  let laneParam = laneParams().includes(editor.keep.laneParam) ? editor.keep.laneParam : "vel";
+  let laneBar = editor.keep.laneBar || 0;
   const vlane = el("div", { class: "vlane" });
   const vbars = [];
   const vkey = el("div", {
@@ -3831,6 +3820,7 @@ function buildPianoEditor(sceneIndex, scene, track) {
   const laneCtl = el("div", { class: "lane-ctl" }, [barChips, clearChip]);
   sheet.appendChild(laneCtl);
   function laneChrome() {
+    if (editor) Object.assign(editor.keep, { laneParam, laneBar });
     vkey.textContent = laneParam;
     vkey.classList.toggle("on", laneParam !== "vel");
     laneCtl.style.display = laneParam === "vel" ? "none" : "";
@@ -3923,7 +3913,7 @@ function buildPianoEditor(sceneIndex, scene, track) {
       const cur = Math.max(start, Math.min(viewOff + viewCount - 1, viewOff + Math.floor((ev.clientX - rect.left) / cw)));
       const len = cur - start + 1;
       if (len !== note.len) {
-        removePitchInRange(lane, midi, start + 1, Math.min(15, start + len - 1), start);
+        removePitchInRange(lane, midi, start + 1, Math.min(lane.length - 1, start + len - 1), start);
         note.len = len;
         moved = true;
         paint();
@@ -3993,13 +3983,14 @@ function buildPianoEditor(sceneIndex, scene, track) {
   }
 
   paint();
-  setTimeout(scrollToNotes, 20); // wait for layout to settle
+  const { top } = editor.keep;
+  setTimeout(() => (top === undefined ? scrollToNotes() : (scrollContainer.scrollTop = top)), 20); // wait for layout to settle
   editor.moveCursor = makeStepCursor(grid, (i) => rowCells[0]?.[i], viewOff, viewCount, (i) => rowCells[rowCells.length - 1]?.[i]);
 }
 
 function buildHarmonyEditor(sceneIndex, scene) {
   if (!scene.harmony || scene.harmony.length === 0) scene.harmony = [0, 0, 0, 0];
-  let selected = 0;
+  let selected = Math.min(editor.keep.selected || 0, scene.harmony.length - 1);
   // Whole-clip octave, like the piano editors' Oct buttons but on the scene:
   // chords are stored as degrees, so the shift lives in playback, not the data.
   const octLabel = () => `oct ${scene.harmonyOct > 0 ? "+" : ""}${scene.harmonyOct || 0}`;
@@ -4031,7 +4022,7 @@ function buildHarmonyEditor(sceneIndex, scene) {
     }
     selected = Math.min(selected, scene.harmony.length - 1);
     rateBtn.textContent = rateLabel();
-    openEditor(sceneIndex, "harmony"); // rebuild: the slot row changed shape
+    openEditor(sceneIndex, "harmony", { selected }); // rebuild: the slot row changed shape
   });
   sheet.appendChild(
     el("div", { class: "tfrow oct-row" }, [
@@ -4080,11 +4071,12 @@ function buildHarmonyEditor(sceneIndex, scene) {
   const row = el("div", { class: "chordrow" });
   const slots = scene.harmony.map((ci, idx) => {
     const slot = el("div", {
-      class: "cslot" + (idx === 0 ? " sel" : ""),
+      class: "cslot" + (idx === selected ? " sel" : ""),
       style: `--tc:${trackColor("harmony")}`,
       html: chordMarkup(ci, { notes: true }),
       onclick: () => {
         selected = idx;
+        editor.keep.selected = idx;
         slots.forEach((s, k) => s.classList.toggle("sel", k === idx));
         refreshRungRow();
         refreshInvRow();
@@ -4187,6 +4179,7 @@ function buildHarmonyEditor(sceneIndex, scene) {
   // harmonic surface everywhere.
   const advanceSel = () => {
     selected = (selected + 1) % scene.harmony.length;
+    editor.keep.selected = selected;
     slots.forEach((s, k) => s.classList.toggle("sel", k === selected));
   };
   // Writes repaint on the next frame, once per burst — a four-wedge strum is
