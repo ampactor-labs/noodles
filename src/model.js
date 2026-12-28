@@ -679,6 +679,10 @@ export function normalizeScene(scene) {
 
 let sceneSeq = 0;
 const SCENE_TAGS = ["A", "B", "C", "D", "E", "F", "G", "H"];
+// A loaded song brings its own names; the next new scene is named after them.
+export function continueSceneTags(scenes) {
+  sceneSeq = Math.max(sceneSeq, scenes.length);
+}
 
 export function makeScene(harmony, drums, melody = null, bass = null, motion = null, steps = null) {
   // Unique past H: A..H, then A2..H2, A3… A 19-scene import used to hand out
@@ -1950,6 +1954,20 @@ export function makeSong() {
     swing: vibe.swing, // global groove, rolled inside the archetype's pocket
     humanize: vibe.humanize || 0, // per-hit timing drift, 0..1 — the FEEL slider starts where the roll put it
   };
+}
+
+// Where a playing track (sceneAfter) or a waiting launch (queueAfter) ends up
+// when the scene list changes. `to` maps an old index to its new one, -1 for a
+// scene that's gone. A playing track stays on something that exists; a launch
+// of a scene that's gone is dropped. -1 in means "nothing", and stays so.
+export function sceneAfter(song, i, to) {
+  if (!(i >= 0)) return -1;
+  const j = to(i);
+  return Math.max(0, Math.min(song.scenes.length - 1, j < 0 ? i : j));
+}
+export function queueAfter(song, i, to) {
+  const j = i >= 0 ? to(i) : -1;
+  return j >= 0 && j < song.scenes.length ? j : -1;
 }
 
 export function arrangeLength(song) {

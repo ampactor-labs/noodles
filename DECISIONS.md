@@ -1011,3 +1011,37 @@ of desktop render time over the sample bank on the third of rolls that
 play it. Porting it to per-hit native nodes on the voice engine's
 envelope mirror is the next render item, and it needs the same
 event-for-event parity pass D31 did.
+
+### D36 — The song outlives the page, and the screen stays on for it
+
+From the December audit, with the builder's go-ahead (2026-12-28). A song
+used to live only in the open page: a reload, a crash or Android clearing a
+background tab replaced it with a fresh roll, undo history and all, with no
+warning. And a phone left alone locks itself, which hides the page, which
+stops the song, so a backing track (use case 2) lasted about as long as the
+screen timeout.
+
+- **The song on the screen is autosaved, and the next visit opens on it.**
+  Written 800 ms after a finger lifts and again as the page hides, only when
+  something changed, and only once something has been played or edited: a
+  visit that just looked still gets a fresh roll. The cold open is unchanged
+  for anyone new, and 🎲 is one tap away for anyone who isn't. "Keep on
+  device" stays a separate slot that only moves when you press it, because a
+  save you made on purpose must not be overwritten by a dice roll.
+- **A song that can't be opened can't lock you out.** A flag goes up while
+  the saved song loads. Finding it still up at the next start means the last
+  try never finished, so the song is set aside (`noodles:autosave-stuck`)
+  and a fresh one is dealt.
+- **The screen is held awake while the song plays or a render runs**
+  (Screen Wake Lock). The browser drops it when the page hides and refuses
+  it in battery saver; then the phone sleeps as before.
+- **Still open: leaving the app still stops the song.** Pressing the power
+  button or switching to a tuner app is a choice, and today it means stop.
+  Letting it play on in the background should work on Android and is
+  unreliable on iPhone (neither tried here), and there would be no
+  notification to stop it from. The builder's call.
+- **The engine follows the scene list** (`scenesChanged`). Undo, a delete or
+  a move used to change the scenes under a transport that kept its old
+  index, so undoing the scene you were hearing left the stop button lit over
+  silence. A track now lands on a scene that exists, and a whole new song (a
+  roll, a load) starts at its first scene, bar one.

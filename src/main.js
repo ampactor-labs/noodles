@@ -39,9 +39,13 @@ import {
   spellPitch,
   stationOfPc,
   relMajorPc,
+  sceneAfter,
+  queueAfter,
+  continueSceneTags,
 } from "./model.js";
 import { createAudio, KIT_NAMES, SAMPLE_KIT_NAMES, HARMONY_PRESET_NAMES, BASS_PRESET_NAMES, MELODY_PRESET_NAMES, CORNERS, colorNamesFor, dominantCorner, DRUM_BANKS, drumCornerNames, MASTER_DEFAULTS, MIX_DEFAULTS, TRACK_VOLUME_MIN_DB, TRACK_VOLUME_MAX_DB, clampTrackDb } from "./audio.js";
 import { createCircleView } from "./circle.js";
+import { store } from "./store.js";
 
 // Pitch range shown in the piano roll, per track.
 const PIANO = { melody: { base: 12, rows: 56 }, bass: { base: 12, rows: 56 } };
@@ -114,7 +118,7 @@ const audio = createAudio(song);
 // Visual-sync trim, persisted: corrects the platform's output-latency
 // estimate for every audio-clock visual at once (set from the ? page).
 const SYNC_NUDGE_KEY = "noodles:sync-nudge";
-let syncNudgeMs = Math.max(-250, Math.min(250, Number(localStorage.getItem(SYNC_NUDGE_KEY)) || 0));
+let syncNudgeMs = Math.max(-250, Math.min(250, Number(store.get(SYNC_NUDGE_KEY)) || 0));
 audio.setSyncNudge(syncNudgeMs);
 const pick = (arr) => arr[Math.floor(Math.random() * arr.length)];
 // A rolled sound is any point in the track's morph space plus a color drawn
@@ -189,7 +193,10 @@ randomizePresets(song.vibe);
 for (const sc of song.scenes) fitBassRegister(sc);
 const PROJECT_SCHEMA = "noodles-project";
 const PROJECT_VERSION = 2; // v2: devices carry full patch specs, not just preset names
-const LOCAL_PROJECT_KEY = "noodles:last-project";
+const LOCAL_PROJECT_KEY = "noodles:last-project"; // the one kept on purpose
+const AUTOSAVE_KEY = "noodles:autosave"; // the one on the screen
+const AUTOSAVE_OPENING_KEY = "noodles:autosave-opening";
+const AUTOSAVE_STUCK_KEY = "noodles:autosave-stuck";
 
 // --- DOM helpers ---
 function el(tag, props = {}, kids = []) {
@@ -409,7 +416,21 @@ function restoreSnap(s) {
   }
   if (s.master && !sameEngineState(s.master, audio.master())) audio.setMaster(s.master);
   selClip = null;
+  followScenes();
   refreshAll();
+}
+// The scene list changed shape: the engine moves any track that was playing a
+// scene that's gone onto one that exists, and the grid's own idea of what's
+// playing follows. Without it, undoing the scene you were hearing left the
+// stop button lit over silence. `to` maps an old scene index to its new one,
+// or to -1 when that scene is gone.
+function followScenes(to = (i) => i) {
+  audio.scenesChanged({ to });
+  playingScene = sceneAfter(song, playingScene, to);
+  for (const t of TRACKS) {
+    playingTracks[t.key] = sceneAfter(song, playingTracks[t.key], to);
+    queuedSceneTracks[t.key] = queueAfter(song, queuedSceneTracks[t.key], to);
+  }
 }
 function undo() {
   if (!undoStack.length) return;
@@ -671,7 +692,7 @@ function openAboutSheet() {
     k("\u25cf record", "arm it in the top bar and jam: scene changes and mute moves write into the timeline, and the hatched bars play silent everywhere, exports included."),
 
     label("keep it"),
-    p("File saves the project to a file or keeps it on this device, and exports a WAV (master or four stems, named for your key) through the full studio chain. What you hear live IS the export chain: same compressors, same room, same everything. Staff PNG engraves your chord line onto real staff paper, ready to send to whoever's teaching you. Samples and mouth-drums stay on this device between visits. And you can write a dare into File before saving: the words travel with the project and greet whoever loads it. Nothing checks, nothing grades; the dare is between you two."),
+    p("noodles opens on the song you left. Rolling a new one replaces it, so keep a song on purpose when you want it back: File saves the project to a file or keeps it on this device, and exports a WAV (master or four stems, named for your key) through the full studio chain. What you hear live IS the export chain: same compressors, same room, same everything. Staff PNG engraves your chord line onto real staff paper, ready to send to whoever's teaching you. Samples and mouth-drums stay on this device between visits. And you can write a dare into File before saving: the words travel with the project and greet whoever loads it. Nothing checks, nothing grades; the dare is between you two."),
     p("Install it and noodles leaves the browser behind: full screen, its own icon, and everything (sounds, samples, exports) works with no signal at all."),
 
     label("the theory, if you want it"),
@@ -737,10 +758,10 @@ function openAboutSheet() {
         onclick: (e) => {
           if (perfHudOn()) {
             stopPerfHud();
-            localStorage.removeItem(PERF_HUD_KEY);
+            store.remove(PERF_HUD_KEY);
           } else {
             startPerfHud();
-            localStorage.setItem(PERF_HUD_KEY, "1");
+            store.set(PERF_HUD_KEY, "1");
           }
           e.target.textContent = `perf overlay · ${perfHudOn() ? "on" : "off"}`;
         },
@@ -752,12 +773,12 @@ function openAboutSheet() {
     // low-latency path — worth trying on any phone where taps feel late.
     (() => {
       const KEY = "noodles:tap-feel";
-      const cur = () => (localStorage.getItem(KEY) === "tight" ? "tight" : "safe");
+      const cur = () => (store.get(KEY) === "tight" ? "tight" : "safe");
       const label = () => `tap response · ${cur()}`;
       const btn = el("div", { class: "tfbtn", text: label(), "data-action": "tap-feel" });
       const restart = el("div", { class: "tfbtn accent", text: "restart to apply", style: "display:none", onclick: () => location.reload() });
       btn.addEventListener("click", () => {
-        localStorage.setItem(KEY, cur() === "tight" ? "safe" : "tight");
+        store.set(KEY, cur() === "tight" ? "safe" : "tight");
         btn.textContent = label();
         restart.style.display = "";
       });
@@ -770,7 +791,7 @@ function openAboutSheet() {
       const val = el("div", { class: "numval", text: label() });
       const nudge = (d) => {
         syncNudgeMs = Math.max(-250, Math.min(250, syncNudgeMs + d));
-        localStorage.setItem(SYNC_NUDGE_KEY, String(syncNudgeMs));
+        store.set(SYNC_NUDGE_KEY, String(syncNudgeMs));
         audio.setSyncNudge(syncNudgeMs);
         val.textContent = label();
       };
@@ -1357,6 +1378,7 @@ function insertSceneAt(index, scene) {
     }
   }
   song.scenes.splice(at, 0, scene);
+  followScenes((i) => (i >= at ? i + 1 : i));
   return at;
 }
 
@@ -1371,6 +1393,7 @@ function swapScenes(a, b) {
       else if (clip.scene === b) clip.scene = a;
     }
   }
+  followScenes((i) => (i === a ? b : i === b ? a : i));
 }
 
 function deleteSceneAt(index) {
@@ -1381,14 +1404,8 @@ function deleteSceneAt(index) {
       .filter((clip) => clip.scene !== index)
       .map((clip) => ({ ...clip, scene: clip.scene > index ? clip.scene - 1 : clip.scene }));
   }
-  if (playingScene === index) playingScene = -1;
-  else if (playingScene > index) playingScene -= 1;
-  for (const t of TRACKS) {
-    if (playingTracks[t.key] === index) playingTracks[t.key] = -1;
-    else if (playingTracks[t.key] > index) playingTracks[t.key] -= 1;
-    if (queuedSceneTracks[t.key] === index) queuedSceneTracks[t.key] = -1;
-    else if (queuedSceneTracks[t.key] > index) queuedSceneTracks[t.key] -= 1;
-  }
+  // Tracks on the deleted scene land on the one that took its place.
+  followScenes((i) => (i === index ? -1 : i > index ? i - 1 : i));
   return true;
 }
 
@@ -1548,17 +1565,26 @@ function openTempoEditor() {
 // longer hands back the old song playing through the new instruments.
 function rerollSong() {
   pushUndo();
+  dealSong();
+}
+function dealSong() {
   const fresh = makeSong();
   for (const key of Object.keys(song)) delete song[key];
   Object.assign(song, fresh);
   randomizePresets(song.vibe);
   for (const sc of song.scenes) fitBassRegister(sc);
   applyVibeMix(song.vibe); // refreshAll below pushes tempo/swing to the engine
+  startFromTheTop();
+  refreshAll();
+}
+// A whole new song under a running transport starts at its own first scene and
+// bar one, not wherever the last song had got to.
+function startFromTheTop() {
   selClip = null;
   arrPlayBar = 0;
   playingScene = -1;
   for (const t of TRACKS) playingTracks[t.key] = -1;
-  refreshAll();
+  audio.scenesChanged({ restart: true });
 }
 
 // Change the global key/scale; harmony follows automatically (it's degree-based),
@@ -4894,7 +4920,7 @@ function restoreMix(mix = {}) {
   updateTrackMixUI();
 }
 
-function applyProject(rawProject) {
+function applyProject(rawProject, { reopen = false } = {}) {
   const project = rawProject?.schema === PROJECT_SCHEMA ? rawProject : { song: rawProject };
   const nextSong = structuredClone(project.song);
   if (!nextSong || !Array.isArray(nextSong.scenes) || !nextSong.scenes.length) {
@@ -4912,16 +4938,16 @@ function applyProject(rawProject) {
   if (!Number.isFinite(Number(nextSong.key))) nextSong.key = 0;
   if (!nextSong.scale) nextSong.scale = "major";
 
-  pushUndo();
+  if (!reopen) pushUndo(); // nothing of yours is on the screen yet at startup
   for (const key of Object.keys(song)) delete song[key];
   Object.assign(song, nextSong);
+  continueSceneTags(song.scenes);
   restoreMix(project.mix);
   restoreDevices(project.devices);
-  selClip = null;
-  arrPlayBar = 0;
-  playingScene = -1;
-  for (const t of TRACKS) playingTracks[t.key] = -1;
+  startFromTheTop();
   refreshAll();
+  if (reopen) return;
+  autosaveSoon(); // a file can finish loading long after the tap that chose it
   // A dare rides the file: someone's words, shown once per load, never
   // enforced — the constraint is social, the app just remembers it.
   if (typeof song.dare === "string" && song.dare.trim()) showDareBanner(song.dare.trim().slice(0, 200));
@@ -4967,8 +4993,10 @@ async function loadProjectFile(file, status) {
 
 function saveLocalProject(status) {
   try {
-    const had = !!localStorage.getItem(LOCAL_PROJECT_KEY);
-    localStorage.setItem(LOCAL_PROJECT_KEY, JSON.stringify(captureProject()));
+    const had = !!store.get(LOCAL_PROJECT_KEY);
+    if (!store.set(LOCAL_PROJECT_KEY, JSON.stringify(captureProject()))) {
+      throw new Error("this browser is blocking storage, or it's full. Download Project still works.");
+    }
     // The clock is the receipt: this save is instant, so a second press would
     // otherwise repeat the same words and look like it did nothing.
     const at = new Date().toLocaleTimeString([], { hour: "numeric", minute: "2-digit", second: "2-digit" });
@@ -4978,9 +5006,65 @@ function saveLocalProject(status) {
   }
 }
 
+// --- Autosave (D36) ---
+// The song on the screen survives the page: a reload, a crash, Android
+// clearing a background tab. It is written a moment after the hand leaves,
+// and once more on the way out, and the next visit opens on it. "Keep on
+// device" stays its own slot: that one only changes when you press it.
+//
+// Nothing is written until something has been played or changed, so a visit
+// that only looked still gets a fresh roll next time.
+let autosaveTimer = 0;
+let autosaved = null; // the text last written, so an idle tap costs no write
+function autosaveNow() {
+  clearTimeout(autosaveTimer);
+  autosaveTimer = 0;
+  if (!userTouched) return;
+  const { savedAt, ...project } = captureProject();
+  const text = JSON.stringify(project);
+  if (text !== autosaved && store.set(AUTOSAVE_KEY, text)) autosaved = text;
+}
+function autosaveSoon() {
+  clearTimeout(autosaveTimer);
+  autosaveTimer = setTimeout(autosaveNow, 800);
+}
+// Every edit in the app ends in one of these, so none of them has to remember.
+for (const type of ["pointerup", "pointercancel", "keyup", "change"]) document.addEventListener(type, autosaveSoon, true);
+window.addEventListener("pagehide", autosaveNow);
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) autosaveNow();
+});
+
+// Startup: the last song back on the grid, or false for a fresh roll. The
+// "opening" flag is up while it loads; finding it already up means the last
+// try never finished, so that song is set aside rather than tried forever.
+function reopenLast() {
+  const text = store.get(AUTOSAVE_KEY);
+  if (!text) return false;
+  if (store.get(AUTOSAVE_OPENING_KEY)) {
+    store.set(AUTOSAVE_STUCK_KEY, text);
+    store.remove(AUTOSAVE_KEY);
+    store.remove(AUTOSAVE_OPENING_KEY);
+    return false;
+  }
+  store.set(AUTOSAVE_OPENING_KEY, "1");
+  try {
+    applyProject(JSON.parse(text), { reopen: true });
+    autosaved = text;
+    return true;
+  } catch {
+    store.set(AUTOSAVE_STUCK_KEY, text);
+    store.remove(AUTOSAVE_KEY);
+    dealSong(); // whatever half-loaded is gone; a fresh song is on the grid
+    return true;
+  } finally {
+    store.remove(AUTOSAVE_OPENING_KEY);
+  }
+}
+
 function loadLocalProject(status) {
   try {
-    const raw = localStorage.getItem(LOCAL_PROJECT_KEY);
+    const raw = store.get(LOCAL_PROJECT_KEY);
     if (!raw) {
       status.textContent = "Nothing kept on this device yet";
       return;
@@ -5084,6 +5168,7 @@ function offerSave(blob, name, label) {
 async function doExport(mode) {
   if (exporting) return;
   exporting = true;
+  holdScreen();
   clearExportOffers();
   // Files carry their key (Eb-dorian, F#-major): the later-improvement
   // pass in another tool starts with the one fact it always needs.
@@ -5115,6 +5200,7 @@ async function doExport(mode) {
     setExportStatus("Export failed: " + e.message);
   }
   exporting = false;
+  holdScreen();
   setExportProgress(null);
   // Over behind a closed sheet, either way it went: the File button keeps a
   // mark until it's opened.
@@ -5248,9 +5334,16 @@ function openExport() {
 // ---------------------------------------------------------------------------
 // Playback → UI sync
 // ---------------------------------------------------------------------------
-if ("serviceWorker" in navigator) {
-  const hadController = !!navigator.serviceWorker.controller;
-  navigator.serviceWorker.addEventListener("controllerchange", () => {
+const serviceWorker = (() => {
+  try {
+    return navigator.serviceWorker;
+  } catch {
+    return null; // site data blocked
+  }
+})();
+if (serviceWorker) {
+  const hadController = !!serviceWorker.controller;
+  serviceWorker.addEventListener("controllerchange", () => {
     // No controller at load = the worker's first install, same code as this
     // page — nothing to swap.
     if (!hadController) return;
@@ -5258,7 +5351,7 @@ if ("serviceWorker" in navigator) {
     else location.reload();
   });
   window.addEventListener("load", () => {
-    navigator.serviceWorker
+    serviceWorker
       .register(`${import.meta.env.BASE_URL}sw.js`, {
         scope: import.meta.env.BASE_URL,
         updateViaCache: "none", // always ask the network; Pages caches sw.js for 600 s
@@ -5345,7 +5438,7 @@ function startPerfHud() {
   };
   perfHudRAF = requestAnimationFrame(tick);
 }
-if (new URLSearchParams(location.search).has("perf") || localStorage.getItem(PERF_HUD_KEY) === "1") startPerfHud();
+if (new URLSearchParams(location.search).has("perf") || store.get(PERF_HUD_KEY) === "1") startPerfHud();
 
 audio.onVisual((e) => {
   if (e.type === "arr") {
@@ -5441,15 +5534,51 @@ audio.onVisual((e) => {
   }
 });
 
-applyVibeMix(song.vibe); // the cold open's roll includes its space
-renderTransport();
-renderSession();
+if (!reopenLast()) {
+  applyVibeMix(song.vibe); // the cold open's roll includes its space
+  renderTransport();
+  renderSession();
+}
+
+// --- The screen stays on while there's something to stay for (D36) ---
+// A phone locks itself half a minute after the last tap, and a locked phone
+// stops the song: exactly the moment both hands are on a guitar. So the song
+// playing, or a render running, holds the screen. The browser lets go of the
+// lock by itself whenever the page is hidden, and refuses it in battery saver
+// or on an http page; then the phone sleeps as it always did.
+let wakeLock = null;
+let wakeAsking = false;
+function holdScreen() {
+  const want = (audio.playing || exporting) && !document.hidden;
+  if (!want) {
+    wakeLock?.release().catch(() => {});
+    wakeLock = null;
+    return;
+  }
+  if (wakeLock || wakeAsking || !navigator.wakeLock) return;
+  wakeAsking = true;
+  navigator.wakeLock.request("screen").then(
+    (lock) => {
+      wakeAsking = false;
+      wakeLock = lock;
+      lock.addEventListener("release", () => {
+        if (wakeLock === lock) wakeLock = null;
+      });
+      holdScreen(); // the song may have stopped while we asked
+    },
+    () => {
+      wakeAsking = false;
+    }
+  );
+}
+audio.onPlaying(holdScreen);
 
 document.addEventListener("visibilitychange", () => {
   if (document.hidden && audio.playing) {
     audio.stop();
     updatePlayBtn(false);
   }
+  holdScreen();
 });
 
 document.addEventListener("keydown", (e) => {

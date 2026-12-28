@@ -80,7 +80,8 @@ Xeon core (D31, measured with `npm run probe:render`).
   four-knob master bus. Melodic tracks dip on each kick (sidechain ducking).
 - **Dice (🎲):** a new key, scale, tempo, groove, sounds and effect levels as
   a four-bar phrase. Undo holds 40 whole-session snapshots, so ↶ undoes a roll.
-- **Files:** save a `.noodles` project to a file or the device, import `.mid`
+- **Files:** the song on the screen is saved as you go, and the next visit opens
+  on it. Save a `.noodles` project to a file or the device, import `.mid`
   files, and export WAV (the full mix, one file per track, or the loop) or a
   PNG of the chords engraved on a staff.
 
@@ -92,6 +93,7 @@ src/audio.js    the audio graph, the transport and offline rendering
 src/main.js     every screen and gesture
 src/circle.js   the circle of fifths
 src/midi.js     .mid import
+src/store.js    localStorage that never throws
 index.html      the page shell and all CSS
 scripts/        headless harnesses, probes, and the sample and icon generators
 public/         the 24 bundled drum samples and the app icons
@@ -167,8 +169,10 @@ that thread longer than a quarter second is an audible gap. On an entry-level
 phone the audio thread can also miss its deadline of 2.67 ms per block of
 samples and crackle.
 
-- Playback stops when the page is hidden. Locking the screen or switching apps
-  stops the song, so a backing track needs the screen on.
+- Playback stops when the page is hidden: pressing the power button or switching
+  apps stops the song. While it plays the app asks the phone to keep its screen
+  on, so a backing track isn't cut off by the screen timeout; battery saver can
+  refuse that.
 - There is no tempo sync (keeping several devices on one shared tempo) with
   other gear. Ableton Link, the usual way to do it, needs UDP multicast on the
   local network, which browsers do not allow (DECISIONS.md D1).
