@@ -1035,11 +1035,9 @@ screen timeout.
 - **The screen is held awake while the song plays or a render runs**
   (Screen Wake Lock). The browser drops it when the page hides and refuses
   it in battery saver; then the phone sleeps as before.
-- **Still open: leaving the app still stops the song.** Pressing the power
-  button or switching to a tuner app is a choice, and today it means stop.
-  Letting it play on in the background should work on Android and is
-  unreliable on iPhone (neither tried here), and there would be no
-  notification to stop it from. The builder's call.
+- **Leaving the app stops the song.** Another app, the power button, a
+  closed tab. The builder's call (2026-12-28): "it should stop playing when
+  leaving the app, cleanly." What cleanly means is D40.
 - **The engine follows the scene list** (`scenesChanged`). Undo, a delete or
   a move used to change the scenes under a transport that kept its old
   index, so undoing the scene you were hearing left the stop button lit over
@@ -1119,3 +1117,32 @@ From the December audit's smaller list.
   then playback again. Playback is what gets the app past the silent switch
   (see `createAudio`), and by the W3C draft it also ends a mic track.
   Not tried on a device.
+
+### D40 — Leaving the app ends the sound, not just the song
+
+The builder's call on D36's open question (2026-12-28): stop on leaving, and
+cleanly. It already stopped the transport, but not what was in the pipe. The
+pad's release, the echo and two seconds of room were still inside, and a
+phone that freezes the page freezes the audio clock with them, so they could
+come out on the first tap back. A tapped pad with the song stopped wasn't
+covered at all.
+
+- **The output fades shut in 50 ms, and everything behind it is thrown
+  away** (`audio.leave`): every voice ends, the room and the echo are
+  emptied, the context goes to sleep. One gain between the live master and
+  the speaker does the fade; it sits at unity otherwise, and exports never
+  pass through it.
+- **It is all written on the audio clock at once**, because the page may not
+  get to run another line after it hides. If the clock froze halfway, the
+  first tap back waits for the rest, at most 90 ms.
+- **Nothing can start while the app is out of sight.** A tap whose samples
+  were still loading when you left used to start the song behind your back.
+- **An open mic take is dropped**, and the mic closes with it.
+- **The Stop button takes back the drum hits already queued.** The clock runs
+  a quarter second ahead, and only the synth voices were being called off, so
+  the beat could land one or two more hits after Stop. Ringing notes still
+  ring out there, as before.
+
+Coming back never resumes by itself: the play button starts the scene you
+were on, or the arrangement from its playhead. Checked in Node against the
+automation the engine writes, not by ear and not on a phone.
