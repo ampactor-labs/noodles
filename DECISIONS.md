@@ -1074,3 +1074,31 @@ bass, and stored 7ths and 9ths stayed in the old scale.
   (`sheetAgain`, set by each opener that can be redrawn).
 - **Delete Clip deletes the clip**: all its bars, its ride, its length and its
   launch settings, not only bar one.
+
+### D38 — An export is what you're looking at, and nothing from a file is trusted
+
+From the December audit. Master and Stems always rendered the arrangement,
+so after a roll, with the whole session grid playing, the file held four bars
+of scene one.
+
+- **The File sheet says what it will render and how long it runs.** This
+  scene, all scenes in order, or the arrangement, with a repeat count for the
+  first two. It opens on the view you're in. "This scene" means the clips
+  you're hearing, a mix of scenes included. The default is four times
+  through, because a four-bar file is a loop and Export loop already makes a
+  better one. A one-shot plays once; follow actions are left out, because
+  they're a performance and ● record writes those down.
+- **One gate for songs from outside** (`normalizeSong`): files, MIDI imports
+  and the autosave. Numbers land in range, the scale has to be one of ours,
+  clips have to point at scenes that exist. A project file's scale name used
+  to go straight into the page as HTML, so a file from a stranger could run
+  code in the app.
+- **MIDI chords are stored root first.** The root is the note the others
+  stack on best in thirds, with the bass part breaking ties, and a bass note
+  from inside the chord makes it a slash chord. A plain triad of the key goes
+  in as its degree. Chords used to be stored lowest pitch class first, so Am
+  came in as a chord on C and only 10 of the 24 plain triads kept their root.
+- **A damaged MIDI file can't freeze the page.** Lengths stop at the end of
+  the file and songs at bar 512; the ledger says what was dropped.
+- **Loading says how it went.** The message used to be written into a sheet
+  that had just closed. The File sheet comes back open with it.

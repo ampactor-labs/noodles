@@ -2073,11 +2073,82 @@ export function queueAfter(song, i, to) {
   return j >= 0 && j < song.scenes.length ? j : -1;
 }
 
+// The one gate a song from outside passes: a file, a MIDI import, an autosave.
+// Whatever it holds, what comes out is a song the app can draw and play:
+// numbers in range, names from our own lists, clips that point at scenes that
+// exist. Older songs lack fields; they get the defaults.
+export const TEMPO_MIN = 40;
+export const TEMPO_MAX = 220;
+const MAX_ARRANGE_BARS = 1024;
+export function normalizeSong(raw) {
+  if (!raw || typeof raw !== "object" || !Array.isArray(raw.scenes) || !raw.scenes.length || !raw.scenes.every((sc) => sc && typeof sc === "object")) {
+    throw new Error("Not a valid Noodles project.");
+  }
+  const s = structuredClone(raw);
+  const num = (v, fallback, lo, hi) => {
+    const n = v === null || v === "" ? NaN : Number(v);
+    return Number.isFinite(n) ? Math.max(lo, Math.min(hi, n)) : fallback;
+  };
+  const int = (...a) => Math.round(num(...a));
+  const obj = (v) => (v && typeof v === "object" && !Array.isArray(v) ? v : {});
+  s.tempo = int(s.tempo, 92, TEMPO_MIN, TEMPO_MAX);
+  s.key = ((int(s.key, 0, -1200, 1200) % 12) + 12) % 12;
+  if (!Object.hasOwn(SCALES, s.scale)) s.scale = "major";
+  s.swing = num(s.swing, 0, 0, 1);
+  s.humanize = num(s.humanize, 0, 0, 1);
+  s.scenes.forEach((sc, i) => {
+    normalizeScene(sc);
+    ensureLaunchSettings(sc);
+    sc.tag = typeof sc.tag === "string" && sc.tag ? sc.tag.slice(0, 12) : SCENE_TAGS[i % SCENE_TAGS.length];
+  });
+  const arrangement = obj(s.arrangement);
+  s.arrangement = Object.fromEntries(
+    ARRANGE_TRACKS.map((t) => [
+      t,
+      (Array.isArray(arrangement[t]) ? arrangement[t] : [])
+        .filter((c) => s.scenes[c?.scene] && Number.isInteger(c.scene) && num(c.start, -1, -1, 1e9) >= 0 && c.start < MAX_ARRANGE_BARS && num(c.len, 0, 0, 1e9) >= 1)
+        .map((c) => ({ ...c, start: Math.round(c.start), len: Math.min(MAX_ARRANGE_BARS - Math.round(c.start), Math.round(c.len)) })),
+    ])
+  );
+  const loop = obj(s.loop);
+  const start = int(loop.start, 0, 0, MAX_ARRANGE_BARS - 1);
+  s.loop = { on: !!loop.on, start, len: int(loop.len, 4, 1, MAX_ARRANGE_BARS - start) };
+  const numbers = (map, lo, hi) => Object.fromEntries(Object.entries(obj(map)).filter(([, v]) => v !== null && Number.isFinite(Number(v))).map(([k, v]) => [k, num(v, 0, lo, hi)]));
+  s.trackSwing = numbers(s.trackSwing, 0, 1);
+  s.laneNudge = numbers(s.laneNudge, -250, 250);
+  const mutes = obj(s.mutes);
+  s.mutes = Object.fromEntries(
+    ARRANGE_TRACKS.filter((t) => Array.isArray(mutes[t])).map((t) => [t, Array.from(mutes[t].slice(0, MAX_ARRANGE_BARS), (v) => (v ? 1 : 0))])
+  );
+  return s;
+}
+
 export function arrangeLength(song) {
   let max = 4;
   for (const t of ARRANGE_TRACKS)
     for (const c of song.arrangement[t]) max = Math.max(max, c.start + c.len);
   return max;
+}
+
+// The session grid written out as an arrangement, for rendering what the grid
+// plays. `rows` are scene picks per track (-1 = silent), in order; each row
+// runs `times` loops of its longest clip, and shorter ones loop under it just
+// as they do live. A one-shot plays once. Follow actions are a performance,
+// so they stay out of it.
+export function gridArrangement(song, rows, times = 1) {
+  const arrangement = Object.fromEntries(ARRANGE_TRACKS.map((t) => [t, []]));
+  let at = 0;
+  for (const row of rows) {
+    const tracks = ARRANGE_TRACKS.filter((t) => song.scenes[row[t]]);
+    const once = Math.max(1, ...tracks.map((t) => clipLengthBars(song.scenes[row[t]], t)));
+    for (const t of tracks) {
+      const sc = song.scenes[row[t]];
+      const len = clipLaunch(sc, t).mode === "oneshot" ? clipLengthBars(sc, t) : once * times;
+      arrangement[t].push({ scene: row[t], start: at, len });
+    }
+    at += once * times;
+  }
+  return { arrangement, bars: Math.max(1, at) };
 }
 
 export function clipAt(song, track, bar) {

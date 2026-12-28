@@ -261,7 +261,10 @@ that's gone plays silence. The song **autosaves** (`noodles:autosave`) once touc
 the next visit; clear that key to get a cold open while testing (D36). An undo redraws the open
 sheet instead of closing it when its opener set `sheetAgain`; `editor.keep` carries the selected
 chord, the picked lane and the scroll position across that redraw (D37). Key and scale changes go
-through `moveKey` in the model, never a loop over steps: lanes run to 64.
+through `moveKey` in the model, never a loop over steps: lanes run to 64. Every song from outside
+(file, MIDI, autosave) goes through `normalizeSong` in `applyProject`; a new song field needs a line
+there. Exports of the grid are an arrangement written by `gridArrangement` and rendered like any
+other (D38).
 
 **`index.html`** — the dark Ableton-style CSS and the shell: `#transport`, `#session`,
 `#arrangement`, `#scrim`, `#sheet`. Colors are per-track. `vite.config.js` targets `esnext`.

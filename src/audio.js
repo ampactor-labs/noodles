@@ -3819,7 +3819,8 @@ export function createAudio(song) {
     // the region — two cycles back to back, keeping the second, so the first
     // pass's reverb/echo/release tail bleeds into the second's downbeat and the
     // file wraps into itself with no click when a looper repeats it.
-    // opts.from is a renderSource() copy; opts.onProgress hears 0..1.
+    // opts.from is a renderSource() copy; opts.bars overrides the length the
+    // arrangement implies; opts.onProgress hears 0..1.
     async renderOffline(soloTrack, opts = {}) {
       const { song, patches, master, desk } = opts.from || this.renderSource();
       const barSec = 240 / song.tempo;
@@ -3897,7 +3898,7 @@ export function createAudio(song) {
         return sliceBuffer(buf, cycleSec, 2 * cycleSec);
       }
 
-      const totalBars = arrangeLength(song);
+      const totalBars = opts.bars || arrangeLength(song);
       return runPass(totalBars * barSec + 2, totalBars * 16, (s) => Math.floor(s / 16));
     },
   };
