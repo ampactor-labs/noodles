@@ -3201,6 +3201,10 @@ export function createAudio(song) {
   let curScene = 0;
   const trackState = Object.fromEntries(TRACK_KEYS.map((track) => [track, { scene: 0, step: 0, total: 0, active: true }]));
   let arrStep = 0;
+  // The session's bar clock: which 16th of the bar this is. Every playing track
+  // starts, wraps and hands over on step 0 of it, so they all share it.
+  let barStep = 0;
+  let handoff = false; // a scene was launched while the arrangement plays
   const queuedTracks = Object.fromEntries(TRACK_KEYS.map((track) => [track, -1]));
   // Queue-state generation. Visual events carry the epoch their queuedTracks
   // snapshot was taken at, and the UI drops older-epoch snapshots: an
@@ -3276,10 +3280,7 @@ export function createAudio(song) {
       const st = trackState[track];
       if (st.active && song.scenes[st.scene]) {
         const scene = song.scenes[st.scene];
-        const launch = clipLaunch(scene, track);
-        const naturalBars = clipLengthBars(scene, track);
-        const limitBars = launch.follow !== "none" ? launch.followBars : naturalBars;
-        const loopSteps = limitBars * 16;
+        const loopSteps = trackLimitBars(scene, track) * 16;
         const posInLoop = ((st.step % loopSteps) + loopSteps) % loopSteps;
         res[track] = { start: time - posInLoop * stepDur, dur: loopSteps * stepDur };
       }
@@ -3289,6 +3290,59 @@ export function createAudio(song) {
 
   function resetTrack(track, sceneIndex) {
     trackState[track] = { scene: sceneIndex, step: 0, total: 0, active: !!song.scenes[sceneIndex] };
+  }
+  const trackOn = (track) => trackState[track].active && !!song.scenes[trackState[track].scene];
+  const trackLimitBars = (scene, track) => {
+    const launch = clipLaunch(scene, track);
+    return launch.follow !== "none" ? launch.followBars : clipLengthBars(scene, track);
+  };
+  // Start from stopped: these clips (-1 for none), all from their top.
+  function startClips(scenes) {
+    mode = "scene";
+    handoff = false;
+    barStep = 0;
+    for (const track of TRACK_KEYS) {
+      resetTrack(track, scenes[track]);
+      queuedTracks[track] = -1;
+    }
+    queueEpoch += 1;
+    scheduleVisual(() => visualCb({ type: "step", scene: curScene, localStep: 0, stepInBar: 0, bar: 0, activeScenes: activeScenes(), queuedTracks: getQueuedTracks(), queueEpoch }));
+  }
+  // A note held across the bar line belongs to the clip that just left.
+  function endTrackAt(track, time) {
+    for (const layer of live.layers[track] || []) layer.releaseAll(time);
+    if (track !== "harmony") return;
+    live.halo?.triggerRelease(time);
+    live.sub.triggerRelease(time);
+  }
+  // Launches land on the bar line (D41), not at the end of the longest clip. A
+  // whole row starts from its top. A clip launched on its own joins the phrase
+  // where it is, bar three against bar three, because its line was written to
+  // walk four chords and would play the first chord's notes over the third.
+  function takeLaunches(time) {
+    const waiting = TRACK_KEYS.filter((track) => queuedTracks[track] >= 0);
+    if (!waiting.length) return;
+    const staying = TRACK_KEYS.filter((track) => queuedTracks[track] < 0 && trackOn(track));
+    const barsOf = (track) => clipLengthBars(song.scenes[trackState[track].scene], track);
+    const lead = staying.includes("harmony") && song.scenes[trackState.harmony.scene].harmony?.length
+      ? "harmony"
+      : staying.sort((a, b) => barsOf(b) - barsOf(a))[0];
+    const at = lead ? trackState[lead].total : 0;
+    for (const track of waiting) {
+      const index = queuedTracks[track];
+      const scene = song.scenes[index];
+      const oneshot = !!scene && clipLaunch(scene, track).mode === "oneshot";
+      // A one-shot plays whole, so one that walks the chords waits for the top.
+      if (oneshot && clipLengthBars(scene, track) > 1 && lead && at % (barsOf(lead) * 16)) continue;
+      endTrackAt(track, time);
+      resetTrack(track, index);
+      queuedTracks[track] = -1;
+      if (!scene || oneshot || !at) continue;
+      const st = trackState[track];
+      st.total = at;
+      if (clipLaunch(scene, track).follow === "none") st.step = at % (clipLengthBars(scene, track) * 16);
+    }
+    queueEpoch += 1;
   }
 
   function targetScene(sceneIndex, follow) {
@@ -3314,55 +3368,40 @@ export function createAudio(song) {
       return;
     }
     const launch = clipLaunch(scene, track);
-    const naturalBars = clipLengthBars(scene, track);
-    const limitBars = launch.follow !== "none" ? launch.followBars : naturalBars;
+    const limitBars = trackLimitBars(scene, track);
     st.total += 1;
     st.step += 1;
-    if (st.step < limitBars * 16) return;
+    // Only ever on a bar line: a clip shortened behind its own playhead used to
+    // wrap mid-bar and stay a few beats out from then on.
+    if (st.step % 16 || st.step < limitBars * 16) return;
     const nextScene = targetScene(st.scene, launch.follow);
     if (nextScene >= 0) {
       resetTrack(track, nextScene);
       return;
     }
+    st.step %= limitBars * 16;
     if (launch.mode === "oneshot") {
-      st.step = 0;
       st.active = false;
-    } else {
-      st.step = 0;
+      st.done = true; // play brings it back with the rest (playAgain)
     }
   }
 
   const clock = new Tone.Loop((time) => {
     sweepTrackPark();
-    if (mode === "arrangement") return tickArrangement(time);
-
-    let maxLimitBars = 1;
-    let maxStep = 0;
-    let anyActive = false;
-    for (const track of TRACK_KEYS) {
-      const st = trackState[track];
-      if (st.active && song.scenes[st.scene]) {
-        anyActive = true;
-        const launch = clipLaunch(song.scenes[st.scene], track);
-        const limitBars = launch.follow !== "none" ? launch.followBars : clipLengthBars(song.scenes[st.scene], track);
-        if (limitBars >= maxLimitBars) {
-          maxLimitBars = limitBars;
-          maxStep = st.step;
-        }
-      }
-    }
-
-    if (!anyActive || maxStep === 0) {
-      let consumed = false;
+    const anyWaiting = TRACK_KEYS.some((track) => queuedTracks[track] >= 0);
+    if (mode === "arrangement") {
+      if (!handoff || !anyWaiting || arrStep % 16) return tickArrangement(time);
+      // A launched scene takes over from the arrangement on this bar.
+      mode = "scene";
       for (const track of TRACK_KEYS) {
-        if (queuedTracks[track] >= 0) {
-          resetTrack(track, queuedTracks[track]);
-          queuedTracks[track] = -1;
-          consumed = true;
-        }
+        endTrackAt(track, time);
+        trackState[track].active = false;
       }
-      if (consumed) queueEpoch += 1;
     }
+    handoff = false;
+
+    if (anyWaiting && !TRACK_KEYS.some(trackOn)) barStep = 0; // nothing to wait for
+    if (barStep === 0) takeLaunches(time);
 
     const activeBefore = activeScenes();
     for (const track of TRACK_KEYS) {
@@ -3375,7 +3414,6 @@ export function createAudio(song) {
     }
     const harmonyState = trackState.harmony;
     const harmonyScene = harmonyState.active ? song.scenes[harmonyState.scene] : null;
-    let visualStep = 0;
     let visualBar = 0;
     if (harmonyScene?.harmony?.length) {
       const stepInBar = harmonyState.step % 16;
@@ -3383,7 +3421,6 @@ export function createAudio(song) {
       const barCount = Math.max(1, Math.ceil(harmonyScene.harmony.length / rate));
       const barOffset = Math.floor(harmonyState.step / 16) % barCount;
       const idx = harmonyIndexAt(harmonyScene, barOffset, stepInBar);
-      visualStep = stepInBar;
       visualBar = barOffset; // the playhead's bar; the chord event carries the slot
       const ci = harmonyScene.harmony[idx];
       const attack = stepInBar === 0 || (rate === 2 && stepInBar === 8 && idx !== harmonyIndexAt(harmonyScene, barOffset, 0));
@@ -3426,8 +3463,15 @@ export function createAudio(song) {
     const anchorsCurrent = trackLoopAnchors(time);
     const queuedCurrent = getQueuedTracks();
     const epochCurrent = queueEpoch;
-    scheduleVisual(() => visualCb({ type: "step", scene: curScene, localStep: visualBar * 16 + visualStep, stepInBar: visualStep, bar: visualBar, activeScenes: activeBefore, queuedTracks: queuedCurrent, queueEpoch: epochCurrent, anchors: anchorsCurrent }), time);
+    // The bar clock, not the chord clip's: with no chords playing this said step
+    // 0 on every 16th, so the editor's cursor stood still and session record
+    // wrote sixteen bars for each one.
+    const stepNow = barStep;
+    // How many bars into its clip each track is, for session record.
+    const barsIn = stepNow ? null : Object.fromEntries(TRACK_KEYS.map((track) => [track, Math.floor(trackState[track].total / 16)]));
+    scheduleVisual(() => visualCb({ type: "step", scene: curScene, localStep: visualBar * 16 + stepNow, stepInBar: stepNow, bar: visualBar, barsIn, activeScenes: activeBefore, queuedTracks: queuedCurrent, queueEpoch: epochCurrent, anchors: anchorsCurrent }), time);
     for (const track of TRACK_KEYS) advanceSceneTrack(track);
+    barStep = (barStep + 1) % 16;
   }, "16n");
 
   let playing = false;
@@ -3563,6 +3607,7 @@ export function createAudio(song) {
       parkContextSoon();
       visualQueue.length = 0;
       for (const track of TRACK_KEYS) queuedTracks[track] = -1; // clear queues on stop
+      handoff = false;
       queueEpoch += 1;
       scheduleVisual(() => visualCb({ type: "queue", activeScenes: activeScenes(), queuedTracks: getQueuedTracks(), queueEpoch }));
     },
@@ -3617,38 +3662,34 @@ export function createAudio(song) {
       return playing;
     },
     launchScene(index) {
-      mode = "scene";
-      focusIndex = index;
-      if (!playing) {
-        curScene = index;
-        for (const track of TRACK_KEYS) resetTrack(track, index);
-        for (const track of TRACK_KEYS) queuedTracks[track] = -1;
-        queueEpoch += 1;
-        scheduleVisual(() => visualCb({ type: "step", scene: index, localStep: 0, stepInBar: 0, bar: 0, activeScenes: activeScenes(), queuedTracks: getQueuedTracks(), queueEpoch }));
-        this.play();
-      } else {
-        curScene = index;
-        for (const track of TRACK_KEYS) queuedTracks[track] = index;
-        queueEpoch += 1;
-        scheduleVisual(() => visualCb({ type: "queue", activeScenes: activeScenes(), queuedTracks: getQueuedTracks(), queueEpoch }));
-      }
+      this.launch(Object.fromEntries(TRACK_KEYS.map((track) => [track, index])), index);
     },
     launchClip(index, track) {
-      mode = "scene";
+      this.launch({ [track]: index }, index);
+    },
+    // Clips by track. Stopped, they start at once and alone; playing, they wait
+    // for the bar line (takeLaunches) and the other tracks carry on.
+    launch(scenes, index) {
       focusIndex = index;
       if (!playing) {
         curScene = index;
-        for (const key of TRACK_KEYS) trackState[key].active = false;
-        for (const key of TRACK_KEYS) queuedTracks[key] = -1;
-        resetTrack(track, index);
-        queueEpoch += 1;
-        scheduleVisual(() => visualCb({ type: "step", scene: index, localStep: 0, stepInBar: 0, bar: 0, activeScenes: activeScenes(), queuedTracks: getQueuedTracks(), queueEpoch }));
+        startClips(Object.fromEntries(TRACK_KEYS.map((track) => [track, scenes[track] ?? -1])));
         this.play();
-      } else {
-        queuedTracks[track] = index;
-        queueEpoch += 1;
-        scheduleVisual(() => visualCb({ type: "queue", activeScenes: activeScenes(), queuedTracks: getQueuedTracks(), queueEpoch }));
+        return;
       }
+      if (mode === "arrangement") handoff = true;
+      if (TRACK_KEYS.every((track) => track in scenes)) curScene = index;
+      Object.assign(queuedTracks, scenes);
+      queueEpoch += 1;
+      scheduleVisual(() => visualCb({ type: "queue", activeScenes: activeScenes(), queuedTracks: getQueuedTracks(), queueEpoch }));
+    },
+    // Play after a stop: the clips you had, from their top, a mix of scenes
+    // included, and a one-shot that had already finished along with them.
+    playAgain() {
+      const had = Object.fromEntries(TRACK_KEYS.map((track) => [track, trackOn(track) || trackState[track].done ? trackState[track].scene : -1]));
+      const any = TRACK_KEYS.some((track) => song.scenes[had[track]]);
+      if (any) this.launch(had, curScene);
+      else this.launchScene(song.scenes[curScene] ? curScene : 0);
     },
     // The song's scenes changed under the transport: a scene moved, was deleted
     // or undone (`to`: old index -> new, -1 for gone), or a whole new song took
@@ -3666,7 +3707,11 @@ export function createAudio(song) {
       }
       curScene = restart ? 0 : sceneAfter(song, curScene, to);
       focusIndex = curScene;
-      if (restart) arrStep = 0;
+      if (restart) {
+        arrStep = 0;
+        barStep = 0;
+        handoff = false;
+      }
       queueEpoch += 1;
       if (playing && mode === "scene") {
         scheduleVisual(() => visualCb({ type: "queue", activeScenes: activeScenes(), queuedTracks: getQueuedTracks(), queueEpoch }));
@@ -3674,6 +3719,7 @@ export function createAudio(song) {
     },
     playArrangement(fromBar = 0) {
       mode = "arrangement";
+      handoff = false;
       arrStep = Math.max(0, fromBar) * 16;
       if (!playing) this.play();
     },

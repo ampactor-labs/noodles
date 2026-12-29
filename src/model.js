@@ -684,6 +684,16 @@ export function continueSceneTags(scenes) {
   sceneSeq = Math.max(sceneSeq, scenes.length);
 }
 
+// A name no other scene has: every Magic scene used to be called ✨, and three
+// rows of ✨ is a guessing game. The next ones are ✨2, ✨3…
+export function freeTag(scenes, tag) {
+  const taken = new Set(scenes.map((sc) => sc.tag));
+  const base = tag.replace(/\d+$/, "");
+  let name = tag;
+  for (let n = 2; taken.has(name); n++) name = base + n;
+  return name;
+}
+
 export function makeScene(harmony, drums, melody = null, bass = null, motion = null, steps = null) {
   // Unique past H: A..H, then A2..H2, A3… A 19-scene import used to hand out
   // three scenes named "A", which made the session grid a guessing game.
@@ -1819,6 +1829,30 @@ export function emptyClip(scene, track) {
   ensureLaunchSettings(scene)[track] = defaultLaunch(track);
 }
 
+// Trade one track's clips between two scenes, with everything that makes them
+// sound as they did: the notes and their length, the ride, the launch settings,
+// and for chords the two-to-a-bar rate and the octave.
+export function swapClips(a, b, track) {
+  for (const sc of [a, b]) {
+    ensureLaunchSettings(sc);
+    sc.steps = normalizeSteps(sc.steps);
+    sc.motion ||= {};
+  }
+  const swap = (x, y, key) => {
+    const kept = x[key];
+    x[key] = y[key];
+    y[key] = kept;
+  };
+  swap(a, b, track);
+  swap(a.launch, b.launch, track);
+  swap(a.motion, b.motion, track);
+  if (track === "harmony") {
+    swap(a, b, "harmonyRate");
+    swap(a, b, "harmonyOct");
+  } else swap(a.steps, b.steps, track);
+  for (const sc of [a, b]) if (!sc.motion[track]) delete sc.motion[track];
+}
+
 // The piano roll's own 🎲: a fresh line from the player this song hired, over
 // the chords this clip will sound under, at the clip's own length. It used to
 // scatter random scale notes that never looked at the chords.
@@ -2099,7 +2133,7 @@ export function normalizeSong(raw) {
   s.scenes.forEach((sc, i) => {
     normalizeScene(sc);
     ensureLaunchSettings(sc);
-    sc.tag = typeof sc.tag === "string" && sc.tag ? sc.tag.slice(0, 12) : SCENE_TAGS[i % SCENE_TAGS.length];
+    sc.tag = freeTag(s.scenes.slice(0, i), typeof sc.tag === "string" && sc.tag ? sc.tag.slice(0, 12) : SCENE_TAGS[i % SCENE_TAGS.length]);
   });
   const arrangement = obj(s.arrangement);
   s.arrangement = Object.fromEntries(

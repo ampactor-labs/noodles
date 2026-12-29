@@ -1146,3 +1146,37 @@ covered at all.
 Coming back never resumes by itself: the play button starts the scene you
 were on, or the arrangement from its playhead. Checked in Node against the
 automation the engine writes, not by ear and not on a phone.
+
+### D41 — A launch lands on the next bar, and one clock says where the bar is
+
+The last of the December audit's main findings, and the grid's smaller ones.
+The help page always said a scene launches on the next bar. It waited for the
+longest clip to finish, and since every roll went to four bars (D21) that was
+up to four bars: 24 seconds at 40 BPM, which reads as a tap that did nothing.
+
+- **A row starts from its top on the next bar line.** Tapping the row that's
+  playing starts it over, and it blinks while it waits like any other. A tap
+  in the last quarter second before the line is already too late for it (the
+  clock runs that far ahead) and lands a bar later.
+- **A clip launched on its own joins the phrase where it is**, bar three
+  against bar three. Rolled lines walk four chords; starting one from its top
+  over the third chord would play the first chord's notes there. Waiting for
+  the longest clip used to hide this. A one-shot plays whole, so one longer
+  than a bar still waits for the top of the phrase.
+- **Notes held across the line end there** when their clip has been replaced.
+- **Launching over the arrangement hands over on its next bar.** It used to
+  play whatever the grid had last been doing until that ran out.
+- **Every track shares one bar clock** (`barStep`). The step events used to
+  read the bar off the chord clip, so with no chords playing the editor's
+  cursor stood still and ● record wrote sixteen bars for every one. A clip
+  shortened behind its own playhead wrapped mid-bar and stayed out of time.
+- **A take is what you heard.** Launching with ● armed no longer adds a bar at
+  the front, and a clip that joined mid-phrase goes into the arrangement at
+  that bar (`off`, D39).
+- **Play after stop brings back the clips you had**, a mix of scenes included.
+  It used to start scene one whenever they weren't all from the same row.
+- **Dragging a clip to another scene takes all of it**: length, ride, launch
+  settings, and the chords' rate and octave (`swapClips`). A finger's drag no
+  longer turns into a page scroll halfway; that part is not tried on a phone.
+- **Scene names are unique** (`freeTag`): ✨, ✨2, ✨3. Old songs get theirs when
+  they load.

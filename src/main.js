@@ -25,6 +25,8 @@ import {
   noteName,
   setScaleContext,
   makeMagicScene,
+  swapClips,
+  freeTag,
   rollDrumPhrase,
   stepsFor,
   keyDisplayName,
@@ -331,6 +333,7 @@ const circleView = createCircleView({
 
 let view = "session"; // 'session' | 'arrangement'
 let sessionRecord = false;
+let recTake = null; // the take being recorded: where each clip was when it began, and its bars so far
 let ppb = 37; // arrangement pixels-per-bar; default zoomed out so bar 8 fills screen
 let arrPlayBar = 0; // arrangement playhead position in bars
 let arrPinching = false; // two-finger zoom in progress — don't scroll under it
@@ -492,11 +495,7 @@ async function togglePlayback() {
     else audio.playArrangement(arrPlayBar);
   } else {
     if (audio.playing) audio.stop();
-    else {
-      const sceneIndex = playingScene >= 0 ? playingScene : 0;
-      audio.launchScene(sceneIndex);
-      setPlaying(sceneIndex);
-    }
+    else audio.playAgain();
   }
   updatePlayBtn(audio.playing);
 }
@@ -514,6 +513,7 @@ function renderTransport() {
       id: "rec-btn",
       onclick: () => {
         sessionRecord = !sessionRecord;
+        recTake = null;
         if (sessionRecord) pushUndo();
         renderTransport();
       },
@@ -1395,6 +1395,7 @@ function insertSceneAt(index, scene) {
       if (clip.scene >= at) clip.scene += 1;
     }
   }
+  scene.tag = freeTag(song.scenes, scene.tag);
   song.scenes.splice(at, 0, scene);
   followScenes((i) => (i >= at ? i + 1 : i));
   return at;
@@ -1600,6 +1601,7 @@ function dealSong() {
 function startFromTheTop() {
   selClip = null;
   arrPlayBar = 0;
+  recTake = null;
   playingScene = -1;
   for (const t of TRACKS) playingTracks[t.key] = -1;
   audio.scenesChanged({ restart: true });
@@ -1759,34 +1761,34 @@ function beginClipDrag(origEv, clip, sceneIndex, track) {
       targetSI = hit.si;
     }
   };
-  const up = () => {
+  const up = (ev) => {
+    clipDragging = false;
     document.removeEventListener("pointermove", move);
     document.removeEventListener("pointerup", up);
+    document.removeEventListener("pointercancel", up);
     clip.style.opacity = "";
     rects.forEach((r) => r.el.style.outline = "");
+    if (ev.type === "pointercancel") return;
     if (targetSI !== sceneIndex) {
       pushUndo();
-      // Swap the clip data between the two scene slots for this track
-      const srcScene = song.scenes[sceneIndex];
-      const dstScene = song.scenes[targetSI];
-      // For drums, harmony, bass, melody — swap the data fields
-      const tmp = structuredClone(srcScene[track]);
-      srcScene[track] = structuredClone(dstScene[track]);
-      dstScene[track] = tmp;
-      const tl = srcScene.launch?.[track];
-      const tdl = dstScene.launch?.[track];
-      if (srcScene.launch && dstScene.launch) {
-        srcScene.launch[track] = structuredClone(tdl);
-        dstScene.launch[track] = structuredClone(tl);
-      }
+      swapClips(song.scenes[sceneIndex], song.scenes[targetSI], track);
       renderSession();
     } else if (!moved) {
       openClipProps(sceneIndex, track);
     }
   };
+  clipDragging = true;
   document.addEventListener("pointermove", move, { passive: true });
   document.addEventListener("pointerup", up);
+  document.addEventListener("pointercancel", up);
 }
+// While a clip is in the hand, the finger moves the clip and not the page. A
+// phone that starts to scroll cancels the pointer, and the drag with it. The
+// listener has to be there before the finger lands to be allowed a say.
+let clipDragging = false;
+sessionEl.addEventListener("touchmove", (e) => {
+  if (clipDragging && e.cancelable) e.preventDefault();
+}, { passive: false });
 
 function openNewClipSheet(sceneIndex, track) {
   // An empty slot was tapped — offer to create a clip or do nothing
@@ -1838,8 +1840,9 @@ function openSceneOptions(sceneIndex) {
       el("div", { class: "tfbtn", text: "▶ Launch", onclick: async () => {
         closeEditor();
         await ensureStarted();
+        const wasPlaying = audio.playing;
         audio.launchScene(sceneIndex);
-        setPlaying(sceneIndex);
+        if (!wasPlaying) setPlaying(sceneIndex);
         updatePlayBtn(audio.playing);
       }}),
       el("div", { class: "tfbtn", text: "Duplicate", onclick: () => {
@@ -2034,13 +2037,14 @@ function applyPlaying() {
     const rowOn = i === playingScene;
     r.row.classList.toggle("playing", rowOn);
     // Row is "queued" if ALL tracks are queued to this scene
-    const rowQueued = !rowOn && TRACKS.every((t) => queuedSceneTracks[t.key] === i);
+    // The row that's playing can be waiting too: a tap on it starts it over.
+    const rowQueued = TRACKS.every((t) => queuedSceneTracks[t.key] === i);
     r.row.classList.toggle("queued", rowQueued);
     for (const t of TRACKS) {
       const c = r.clips[t.key];
       if (c && c.classList.contains("filled")) {
         c.classList.toggle("playing", playingTracks[t.key] === i);
-        c.classList.toggle("queued", queuedSceneTracks[t.key] === i && playingTracks[t.key] !== i);
+        c.classList.toggle("queued", queuedSceneTracks[t.key] === i);
       }
     }
   });
@@ -5533,7 +5537,10 @@ audio.onVisual((e) => {
   }
 
   if (e.type === "step") {
-    if (sessionRecord && audio.playing && e.stepInBar === 0 && view === "session") {
+    // Once a bar, from the clock itself: the paint a launch asks for right away
+    // is a "step" too, and it used to put an extra bar at the head of a take.
+    if (sessionRecord && audio.playing && e.barsIn && view === "session") {
+      recTake ||= { from: { ...e.barsIn }, bars: 0 };
       for (const track of ARRANGE_TRACKS) {
         const sceneIdx = e.activeScenes[track];
         const trackArr = song.arrangement[track];
@@ -5559,19 +5566,18 @@ audio.onVisual((e) => {
         }
 
         if (sceneIdx !== undefined && sceneIdx >= 0) {
-          let extended = false;
-          for (const c of trackArr) {
-            if (c.scene === sceneIdx && c.start + c.len === arrPlayBar) {
-              c.len += 1;
-              extended = true;
-              break;
-            }
-          }
-          if (!extended) {
-            trackArr.push({ scene: sceneIdx, start: arrPlayBar, len: 1 });
-          }
+          // Where in its scene this bar is. Whatever was already playing when
+          // the take began starts from the top there, chords and all; a clip
+          // that joined later goes in at the bar it joined on.
+          const bar = e.barsIn[track];
+          const start = [recTake.from[track], recTake.from.harmony].find((b) => bar === b + recTake.bars) || 0;
+          const off = bar - start;
+          const c = trackArr.find((c) => c.scene === sceneIdx && c.start + c.len === arrPlayBar && (c.off || 0) + c.len === off);
+          if (c) c.len += 1;
+          else trackArr.push({ scene: sceneIdx, start: arrPlayBar, len: 1, ...(off ? { off } : {}) });
         }
       }
+      recTake.bars += 1;
       arrPlayBar++;
     }
 
@@ -5630,7 +5636,10 @@ function holdScreen() {
     }
   );
 }
-audio.onPlaying(holdScreen);
+audio.onPlaying((on) => {
+  if (!on) recTake = null;
+  holdScreen();
+});
 
 // Leaving the app stops the song, and stops it clean (D40): whatever was
 // sounding, a tapped pad as much as the loop, is gone when you come back, and
