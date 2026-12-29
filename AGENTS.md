@@ -189,7 +189,8 @@ spreads (corners AND space table) must stay ≲2.5 dB or randomizing sounds star
 the mix. One `Tone.Loop("16n")` clock drives both Scene looping and Arrangement
 playback, emitting UI events through the rAF visual pump (`scheduleVisual`, latency-
 compensated against the audio clock) → `onVisual`. Public API:
-`init/play/stop/playing`, `launchScene`/`launchClip`, `playArrangement`/`setArrangePos`/
+`init/play/playAgain/stop/leave/playing`, `launchScene`/`launchClip` (next bar line, D41),
+`playArrangement`/`setArrangePos`/
 `enterArrangement`, `setTempo`/`setSwing`, `preview`/`previewHit`/`previewNote`, mixer
 `mix`/`setMix`/`resetMix`/`setVol`/`setPan`/`setSend`/`setEcho`/`setMute`/`setSolo`/
 `trackMuted`/`anySolo`/`meter`, preset getters/setters
@@ -285,7 +286,7 @@ measuring which lane loses the fewest hits, and an on-screen ledger reports fide
 and anything the grid could not hold. `src/midi.js` is the canonical importer;
 `woodshed/tools/mid2noodles.mjs` shims it for the CLI.
 
-Session clip grid with quantized launch, per-clip launch modes (loop/one-shot) and
+Session clip grid with launches on the next bar (D41), per-clip launch modes (loop/one-shot) and
 follow-actions; Arrangement timeline with drag-move, edge-resize, split, duplicate, delete,
 cross-track drag, a loop brace, and a gliding playhead; session-record (arm ● and your
 scene launches AND your M/S mute moves get written into the arrangement bar by bar — the
